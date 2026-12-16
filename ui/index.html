@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Blackhole Kitchen</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>Blackhole Kitchen</h1>
+        <p class="sub">Unpack and repack Android images: system, system_ext, product, vendor, vendor_dlkm, boot.</p>
+      </header>
+
+      <section class="card">
+        <h2>Unpack image</h2>
+        <div class="row">
+          <label for="image">Image file</label>
+          <input id="image" type="text" placeholder="/path/to/system.img" />
+        </div>
+        <div class="row">
+          <label for="outDir">Work folder</label>
+          <input id="outDir" type="text" placeholder="/path/to/work" />
+        </div>
+        <div class="actions">
+          <button id="btnUnpack" class="primary">Unpack</button>
+          <button id="btnScan">Refresh list</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Unpacked images <span id="workPath" class="muted"></span></h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Partition</th>
+              <th>Type</th>
+              <th>Sparse</th>
+              <th>Folder</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody id="projects">
+            <tr>
+              <td colspan="5" class="muted">No unpacked images yet.</td>
+            </tr>
+          </tbody>
+        </table>
+        <p class="hint">
+          Permissions and SELinux labels are in <code>&lt;partition&gt;/.perms/fs_config</code> and
+          <code>&lt;partition&gt;/.perms/selinux_file_contexts</code>. Edit them before repack.
+        </p>
+      </section>
+
+      <section class="card">
+        <h2>Log</h2>
+        <pre id="log"></pre>
+      </section>
+    </main>
+    <script src="main.js"></script>
+  </body>
+</html>
