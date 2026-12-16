@@ -30,10 +30,23 @@ pub struct UnpackResult {
     pub log: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectSummary {
     pub dir: String,
     pub info: ImageInfo,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RepackOptions {
+    /// "ext4", "erofs", "f2fs", or empty/None to keep the original type.
+    pub fs_type: Option<String>,
+    /// Some(true) = sparse output, Some(false) = raw output, None = keep original.
+    pub sparse: Option<bool>,
+    /// EROFS compression algorithm: lz4, lz4hc, zstd, lzma, deflate.
+    pub erofs_compress: Option<String>,
+    /// EROFS compression level. 0 or None = tool default.
+    pub erofs_level: Option<u32>,
 }
 
 pub struct Kitchen {
@@ -243,7 +256,12 @@ impl Kitchen {
     }
 
     /// Repack a project folder back into an image file.
-    pub fn repack(&self, project_dir: &Path, output: &Path) -> Result<String, String> {
+    pub fn repack(
+        &self,
+        project_dir: &Path,
+        output: &Path,
+        options: &RepackOptions,
+    ) -> Result<String, String> {
         let project_dir = fs::canonicalize(project_dir)
             .map_err(|e| format!("Cannot open project folder {}: {e}", project_dir.display()))?;
         let info = read_info(&project_dir)?;
@@ -291,7 +309,18 @@ impl Kitchen {
             return Err(format!("Missing {}", contexts.display()));
         }
 
-        let pack_out = if info.sparse {
+        let fs_type = options
+            .fs_type
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && s != "keep")
+            .unwrap_or_else(|| info.fs_type.clone());
+        if !matches!(fs_type.as_str(), "ext4" | "erofs" | "f2fs") {
+            return Err(format!("Unsupported filesystem type: {fs_type}"));
+        }
+        let sparse = options.sparse.unwrap_or(info.sparse);
+
+        let pack_out = if sparse {
             output_abs.with_file_name(format!(
                 ".{}.raw.tmp",
                 output_abs
@@ -310,7 +339,7 @@ impl Kitchen {
         let mut args: Vec<String> = vec![
             "pack".to_string(),
             "--type".to_string(),
-            info.fs_type.clone(),
+            fs_type.clone(),
             "-s".to_string(),
             project_dir.to_string_lossy().into_owned(),
             "-o".to_string(),
@@ -328,7 +357,7 @@ impl Kitchen {
             "-l".to_string(),
             "2".to_string(),
         ];
-        match info.fs_type.as_str() {
+        match fs_type.as_str() {
             "ext4" => {
                 args.push("-z".to_string());
                 args.push(ext4_size(size).to_string());
@@ -338,8 +367,36 @@ impl Kitchen {
                 args.push(f2fs_size(size).to_string());
             }
             "erofs" => {
+                let compress = options
+                    .erofs_compress
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "lz4".to_string());
+                let max_level = match compress.as_str() {
+                    "lz4" => 0,
+                    "lz4hc" => 12,
+                    "zstd" => 22,
+                    "lzma" | "deflate" => 9,
+                    other => return Err(format!("Unsupported EROFS compression: {other}")),
+                };
                 args.push("--compress".to_string());
-                args.push("lz4".to_string());
+                args.push(compress.clone());
+                let level = options.erofs_level.unwrap_or(0);
+                if level > 0 {
+                    if max_level == 0 {
+                        return Err(format!(
+                            "Compression level is not supported for {compress}"
+                        ));
+                    }
+                    if level > max_level {
+                        return Err(format!(
+                            "Compression level for {compress} must be 1..{max_level}"
+                        ));
+                    }
+                    args.push("--compress-level".to_string());
+                    args.push(level.to_string());
+                }
             }
             other => return Err(format!("Unsupported filesystem type: {other}")),
         }
@@ -350,7 +407,7 @@ impl Kitchen {
             return Err(format!("imgkit pack failed. See log.\n{log}"));
         }
 
-        if info.sparse {
+        if sparse {
             let args = vec![
                 pack_out.to_string_lossy().into_owned(),
                 output_abs.to_string_lossy().into_owned(),
@@ -681,8 +738,44 @@ mod tests {
         assert!(PathBuf::from(&unpacked.dir).join("bin/tool").is_file());
 
         let out_img = tmp.join("out").join("system.img");
-        kitchen.repack(Path::new(&unpacked.dir), &out_img).unwrap();
+        kitchen
+            .repack(Path::new(&unpacked.dir), &out_img, &RepackOptions::default())
+            .unwrap();
         assert!(out_img.is_file());
+
+        // Convert the same project to EROFS with zstd compression.
+        let out_erofs = tmp.join("out").join("system_erofs.img");
+        kitchen
+            .repack(
+                Path::new(&unpacked.dir),
+                &out_erofs,
+                &RepackOptions {
+                    fs_type: Some("erofs".to_string()),
+                    sparse: Some(false),
+                    erofs_compress: Some("zstd".to_string()),
+                    erofs_level: Some(5),
+                },
+            )
+            .unwrap();
+        // EROFS magic is 0xE2E1F5E0 (little endian) at offset 1024.
+        let erofs_head = read_head(&out_erofs, 1028).unwrap();
+        assert_eq!(&erofs_head[1024..1028], &[0xe2, 0xe1, 0xf5, 0xe0]);
+
+        // Convert to sparse EROFS as well.
+        let out_sparse = tmp.join("out").join("system_sparse.img");
+        kitchen
+            .repack(
+                Path::new(&unpacked.dir),
+                &out_sparse,
+                &RepackOptions {
+                    fs_type: Some("erofs".to_string()),
+                    sparse: Some(true),
+                    erofs_compress: Some("lz4hc".to_string()),
+                    erofs_level: Some(9),
+                },
+            )
+            .unwrap();
+        assert!(is_sparse(&read_head(&out_sparse, 4).unwrap()));
         let projects = list_projects(&out_root);
         assert_eq!(projects.len(), 1);
         assert_eq!(projects[0].info.name, "system");

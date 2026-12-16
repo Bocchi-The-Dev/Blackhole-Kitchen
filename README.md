@@ -17,7 +17,15 @@ Bundled command line tools do the heavy work:
 - `magiskboot` unpacks and repacks boot images.
 - `img2simg` converts a raw image back to sparse format when the source image was sparse.
 
-The app is in `src-tauri/` (Rust). The UI is plain HTML, CSS and JS in `ui/`.
+The app is in `src-tauri/` (Rust). The UI is plain HTML, CSS and JS in `ui/`. It follows a Material 3 Expressive style with a sidebar for Home, Unpack and Repack, and a light/dark theme switch.
+
+### Features
+
+- Pick the image file and work folder with native file dialogs.
+- Home page with an overview of all projects in the work folder.
+- Repack a filesystem project as EXT4, EROFS or F2FS (or keep the original type).
+- Choose raw or sparse output for filesystem images.
+- For EROFS, choose the compression algorithm (LZ4, LZ4 HC, Zstd, LZMA, Deflate) and level.
 
 ### `.perms` folder
 

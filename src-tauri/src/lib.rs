@@ -1,8 +1,11 @@
 mod kitchen;
 
-use kitchen::{list_projects, resolve_bin_dir, Kitchen, ProjectSummary, UnpackResult};
+use kitchen::{
+    list_projects, resolve_bin_dir, Kitchen, ProjectSummary, RepackOptions, UnpackResult,
+};
 use std::path::PathBuf;
 use tauri::Manager;
+use tauri_plugin_dialog::DialogExt;
 
 struct AppState {
     kitchen: Kitchen,
@@ -27,14 +30,36 @@ fn get_defaults(state: tauri::State<AppState>) -> Defaults {
 }
 
 #[tauri::command]
+async fn pick_image(app: tauri::AppHandle) -> Option<String> {
+    app.dialog()
+        .file()
+        .add_filter("Android images", &["img", "bin"])
+        .set_title("Choose an image to unpack")
+        .blocking_pick_file()
+        .and_then(|path| path.into_path().ok())
+        .map(|path| path.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+async fn pick_folder(app: tauri::AppHandle, title: Option<String>) -> Option<String> {
+    app.dialog()
+        .file()
+        .set_title(title.unwrap_or_else(|| "Choose a folder".to_string()))
+        .blocking_pick_folder()
+        .and_then(|path| path.into_path().ok())
+        .map(|path| path.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
 fn unpack_image(
     state: tauri::State<AppState>,
     image: String,
     out_dir: String,
 ) -> Result<UnpackResult, String> {
-    state
-        .kitchen
-        .unpack(PathBuf::from(image.trim()).as_path(), PathBuf::from(out_dir.trim()).as_path())
+    state.kitchen.unpack(
+        PathBuf::from(image.trim()).as_path(),
+        PathBuf::from(out_dir.trim()).as_path(),
+    )
 }
 
 #[tauri::command]
@@ -42,10 +67,13 @@ fn repack_image(
     state: tauri::State<AppState>,
     project_dir: String,
     output: String,
+    options: Option<RepackOptions>,
 ) -> Result<String, String> {
-    state
-        .kitchen
-        .repack(PathBuf::from(project_dir.trim()).as_path(), PathBuf::from(output.trim()).as_path())
+    state.kitchen.repack(
+        PathBuf::from(project_dir.trim()).as_path(),
+        PathBuf::from(output.trim()).as_path(),
+        &options.unwrap_or_default(),
+    )
 }
 
 #[tauri::command]
@@ -55,6 +83,7 @@ fn scan_projects(out_dir: String) -> Vec<ProjectSummary> {
 
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let resource_dir = app.path().resource_dir().ok();
             let bin_dir = resolve_bin_dir(resource_dir.as_deref());
@@ -72,6 +101,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_defaults,
+            pick_image,
+            pick_folder,
             unpack_image,
             repack_image,
             scan_projects
