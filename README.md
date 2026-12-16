@@ -37,8 +37,11 @@ Add this to `/etc/pacman.conf`:
 
 ```ini
 [blackhole-kitchen]
+SigLevel = Optional TrustAll
 Server = https://bocchi-the-dev.github.io/Blackhole-Kitchen/arch/x86_64
 ```
+
+The repository is not signed yet, so the `SigLevel` line is needed.
 
 Then install with:
 
@@ -86,8 +89,8 @@ The tools come from [MIO-KITCHEN-SOURCE](https://github.com/ColdWindScholar/MIO-
 
 `.github/workflows/ci.yml` runs on GitHub Actions for pushes, pull requests and manual runs:
 
-- **Linux:** runs the Rust tests and builds a `.deb` package.
-- **Arch Linux:** builds an Arch package (`.pkg.tar.zst`) from `packaging/arch/PKGBUILD`.
+- **Linux:** runs the Rust tests, builds the portable binary, packages the `.deb` and the Arch package (`.pkg.tar.zst`), and builds the pacman repository in `pages/arch/x86_64/`. It uploads the `.deb`, the portable binary, the Arch package and the Pages artifact.
+- **Publish Arch repository:** deploys the pacman repository to GitHub Pages on pushes to `main`.
 - **Windows:** builds the NSIS installer.
 
-Each job uploads the result as a workflow artifact.
+The Arch package is made from the same portable Linux binary as the `.deb`, so CI does not need Docker or an Arch container. Locally, `packaging/arch/PKGBUILD` still works with `makepkg` on Arch.

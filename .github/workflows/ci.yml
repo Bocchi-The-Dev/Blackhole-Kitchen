@@ -17,7 +17,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file \
-            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev zstd
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -42,45 +42,27 @@ jobs:
       - name: Build app
         run: npm run build -- --bundles deb
 
-      - name: Upload Linux artifact
+      - name: Build Arch package and repository
+        run: |
+          bash packaging/arch/make-pkg.sh packaging/arch
+          pkg=$(ls packaging/arch/blackhole-kitchen-*.pkg.tar.zst)
+          python3 packaging/arch/make-repo.py pages/arch/x86_64 "$pkg" "packaging/arch/.$(basename "$pkg").PKGINFO"
+
+      - name: Upload Linux .deb artifact
         uses: actions/upload-artifact@v4
         with:
           name: blackhole-kitchen-linux-deb
           path: src-tauri/target/release/bundle/deb/*.deb
           if-no-files-found: error
 
-  arch:
-    name: Build (Arch Linux)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
+      - name: Upload portable Linux binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: blackhole-kitchen-linux-portable
+          path: src-tauri/target/release/blackhole-kitchen
+          if-no-files-found: error
 
-      - name: Build Arch package
-        run: |
-          for i in 1 2 3 4 5; do
-            docker pull archlinux:latest && break
-            echo "Docker pull failed, retry $i"
-            sleep $((i * 20))
-          done
-          docker run --rm -v "$PWD":/src -w /src archlinux:latest bash -euxo pipefail -c '
-            pacman -Syu --noconfirm --needed base-devel git rust nodejs npm \
-              webkit2gtk-4.1 gtk3 libappindicator librsvg openssl curl wget \
-              file xdotool pkgconf zstd
-            npm ci
-            npm run build -- --no-bundle
-            useradd -m builder
-            chown -R builder:builder packaging/arch
-            su builder -c "cd packaging/arch && makepkg -d -f"
-            mkdir -p pages/arch/x86_64
-            cp packaging/arch/*.pkg.tar.zst pages/arch/x86_64/
-            cd pages/arch/x86_64
-            repo-add -R blackhole-kitchen.db.tar.gz *.pkg.tar.zst
-            rm -f blackhole-kitchen.db blackhole-kitchen.files
-            cp blackhole-kitchen.db.tar.gz blackhole-kitchen.db
-            cp blackhole-kitchen.files.tar.gz blackhole-kitchen.files
-          '
-
-      - name: Upload Arch artifact
+      - name: Upload Arch package artifact
         uses: actions/upload-artifact@v4
         with:
           name: blackhole-kitchen-arch
@@ -95,7 +77,7 @@ jobs:
 
   deploy-arch-repo:
     name: Publish Arch repository (GitHub Pages)
-    needs: arch
+    needs: linux
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
