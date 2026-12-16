@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const SPARSE_MAGIC: [u8; 4] = [0x3a, 0xff, 0x26, 0xed];
 const PERMS_DIR: &str = ".perms";
 const INFO_FILE: &str = "image.json";
+const PROJECT_FILE: &str = "project.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImageInfo {
@@ -26,14 +27,36 @@ pub struct ImageInfo {
 #[derive(Debug, Clone, Serialize)]
 pub struct UnpackResult {
     pub info: ImageInfo,
+    /// Folder of the unpacked image inside the project folder.
     pub dir: String,
+    /// Project folder that holds this image.
+    pub project_dir: String,
     pub log: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProjectSummary {
+pub struct ProjectMeta {
+    pub name: String,
+    #[serde(default)]
+    pub created: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectImage {
+    /// Folder of the unpacked image inside the project folder.
     pub dir: String,
     pub info: ImageInfo,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectSummary {
+    /// Project folder.
+    pub dir: String,
+    pub name: String,
+    pub created: u64,
+    /// Total size of the project folder in bytes.
+    pub size: u64,
+    pub images: Vec<ProjectImage>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -120,7 +143,7 @@ impl Kitchen {
         Ok((output.status.success(), log))
     }
 
-    /// Unpack an image into a project folder `<out_root>/<name>`.
+    /// Unpack an image into a new project folder `<out_root>/<name>`.
     pub fn unpack(&self, image: &Path, out_root: &Path) -> Result<UnpackResult, String> {
         let image = fs::canonicalize(image)
             .map_err(|e| format!("Cannot open image {}: {e}", image.display()))?;
@@ -138,15 +161,45 @@ impl Kitchen {
             .map_err(|e| format!("Cannot create {}: {e}", out_root.display()))?;
         let out_root = fs::canonicalize(out_root)
             .map_err(|e| format!("Cannot open {}: {e}", out_root.display()))?;
-        let final_dir = out_root.join(&name);
-        if final_dir.exists() {
+        let project_dir = out_root.join(&name);
+        if project_dir.exists() {
             return Err(format!(
-                "{} already exists. Remove it or pick another output folder.",
-                final_dir.display()
+                "A project named \"{name}\" already exists. Rename it, delete it, or add the image to that project."
             ));
         }
+        fs::create_dir(&project_dir)
+            .map_err(|e| format!("Cannot create {}: {e}", project_dir.display()))?;
 
-        let head = read_head(&image, 4096)?;
+        let result = match self.unpack_into_dir(&image, &name, &project_dir) {
+            Ok(result) => result,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&project_dir);
+                return Err(err);
+            }
+        };
+        let meta = ProjectMeta {
+            name,
+            created: now_unix(),
+        };
+        if let Err(err) = write_project_meta(&project_dir, &meta) {
+            let _ = fs::remove_dir_all(&project_dir);
+            return Err(err);
+        }
+        Ok(result)
+    }
+
+    /// Unpack an image into `<project_dir>/<name>`.
+    fn unpack_into_dir(
+        &self,
+        image: &Path,
+        name: &str,
+        project_dir: &Path,
+    ) -> Result<UnpackResult, String> {
+        let final_dir = project_dir.join(name);
+        if final_dir.exists() {
+            return Err(format!("Image \"{name}\" is already in this project."));
+        }
+        let head = read_head(image, 4096)?;
         let mut log = String::new();
 
         let info = if is_boot_image(&head) {
@@ -164,7 +217,7 @@ impl Kitchen {
                 return Err("magiskboot unpack failed. See log.".to_string());
             }
             ImageInfo {
-                name: name.clone(),
+                name: name.to_string(),
                 kind: "boot".to_string(),
                 fs_type: "boot".to_string(),
                 sparse: false,
@@ -173,7 +226,7 @@ impl Kitchen {
                 source: image.to_string_lossy().into_owned(),
             }
         } else {
-            let tmp = out_root.join(format!(".{name}.unpack"));
+            let tmp = project_dir.join(format!(".{name}.unpack"));
             if tmp.exists() {
                 let _ = fs::remove_dir_all(&tmp);
             }
@@ -189,7 +242,7 @@ impl Kitchen {
                 "-l".to_string(),
                 "2".to_string(),
             ];
-            let (ok, out) = self.run("imgkit", &args, &out_root)?;
+            let (ok, out) = self.run("imgkit", &args, project_dir)?;
             log.push_str(&out);
             if !ok {
                 let _ = fs::remove_dir_all(&tmp);
@@ -200,7 +253,7 @@ impl Kitchen {
             let fs_type = parse_fs_type(&out).unwrap_or_else(|| "ext4".to_string());
 
             // imgkit writes `<tmp>/<name>/` and `<tmp>/config/<name>_*`.
-            let extracted = if tmp.join(&name).is_dir() {
+            let extracted = if tmp.join(name).is_dir() {
                 tmp.join(&name)
             } else {
                 find_extracted_dir(&tmp).ok_or("imgkit did not extract any files")?
@@ -212,18 +265,18 @@ impl Kitchen {
             fs::create_dir_all(&perms).map_err(|e| format!("Cannot create .perms: {e}"))?;
             let config = tmp.join("config");
 
-            let fs_config = find_config(&config, &name, "_fs_config");
+            let fs_config = find_config(&config, name, "_fs_config");
             match fs_config {
                 Some(path) => {
                     fs::rename(&path, perms.join("fs_config"))
                         .map_err(|e| format!("Cannot move fs_config: {e}"))?;
                 }
                 None => {
-                    fs::write(perms.join("fs_config"), default_fs_config(&final_dir, &name))
+                    fs::write(perms.join("fs_config"), default_fs_config(&final_dir, name))
                         .map_err(|e| format!("Cannot write fs_config: {e}"))?;
                 }
             }
-            let contexts = find_config(&config, &name, "_file_contexts");
+            let contexts = find_config(&config, name, "_file_contexts");
             match contexts {
                 Some(path) => {
                     fs::rename(&path, perms.join("selinux_file_contexts"))
@@ -237,12 +290,12 @@ impl Kitchen {
 
             let _ = fs::remove_dir_all(&tmp);
             ImageInfo {
-                name: name.clone(),
+                name: name.to_string(),
                 kind: "fs".to_string(),
                 fs_type,
                 sparse,
                 mount_point: format!("/{name}"),
-                label: name.clone(),
+                label: name.to_string(),
                 source: image.to_string_lossy().into_owned(),
             }
         };
@@ -251,6 +304,7 @@ impl Kitchen {
         Ok(UnpackResult {
             info,
             dir: final_dir.to_string_lossy().into_owned(),
+            project_dir: project_dir.to_string_lossy().into_owned(),
             log,
         })
     }
@@ -422,6 +476,85 @@ impl Kitchen {
         }
         Ok(log)
     }
+
+    /// Create an empty project folder `<out_root>/<name>`.
+    pub fn create_project(&self, out_root: &Path, name: &str) -> Result<ProjectSummary, String> {
+        let name = valid_project_name(name)?;
+        fs::create_dir_all(out_root)
+            .map_err(|e| format!("Cannot create {}: {e}", out_root.display()))?;
+        let out_root = fs::canonicalize(out_root)
+            .map_err(|e| format!("Cannot open {}: {e}", out_root.display()))?;
+        let dir = out_root.join(&name);
+        if dir.exists() {
+            return Err(format!("A project named \"{name}\" already exists."));
+        }
+        fs::create_dir(&dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
+        let meta = ProjectMeta {
+            name,
+            created: now_unix(),
+        };
+        if let Err(err) = write_project_meta(&dir, &meta) {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(err);
+        }
+        Ok(project_summary(&dir, meta))
+    }
+
+    /// Rename a project folder and its display name.
+    pub fn rename_project(&self, project_dir: &Path, new_name: &str) -> Result<(), String> {
+        let new_name = valid_project_name(new_name)?;
+        let project_dir = fs::canonicalize(project_dir)
+            .map_err(|e| format!("Cannot open project folder {}: {e}", project_dir.display()))?;
+        let mut meta = ensure_project(&project_dir)?;
+        let parent = project_dir.parent().ok_or("Cannot rename a root folder")?;
+        let target = parent.join(&new_name);
+        if target != project_dir {
+            if target.exists() {
+                return Err(format!("A folder named \"{new_name}\" already exists."));
+            }
+            fs::rename(&project_dir, &target)
+                .map_err(|e| format!("Cannot rename project folder: {e}"))?;
+        }
+        meta.name = new_name;
+        write_project_meta(&target, &meta)
+    }
+
+    /// Unpack an image into an existing project folder.
+    pub fn add_image(&self, project_dir: &Path, image: &Path) -> Result<UnpackResult, String> {
+        let project_dir = fs::canonicalize(project_dir)
+            .map_err(|e| format!("Cannot open project folder {}: {e}", project_dir.display()))?;
+        ensure_project(&project_dir)?;
+        let image = fs::canonicalize(image)
+            .map_err(|e| format!("Cannot open image {}: {e}", image.display()))?;
+        if !image.is_file() {
+            return Err(format!("Not a file: {}", image.display()));
+        }
+        let name = image
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .ok_or("Image file has no valid name")?
+            .to_string();
+        if project_dir.join(&name).exists() {
+            return Err(format!("Image \"{name}\" is already in this project."));
+        }
+        self.unpack_into_dir(&image, &name, &project_dir)
+    }
+
+    /// Remove one image folder from a project.
+    pub fn remove_image(&self, project_dir: &Path, image_dir: &Path) -> Result<(), String> {
+        let project_dir = fs::canonicalize(project_dir)
+            .map_err(|e| format!("Cannot open project folder {}: {e}", project_dir.display()))?;
+        ensure_project(&project_dir)?;
+        let image_dir = fs::canonicalize(image_dir)
+            .map_err(|e| format!("Cannot open image folder {}: {e}", image_dir.display()))?;
+        if image_dir.parent() != Some(project_dir.as_path()) {
+            return Err("Image folder is not inside this project.".to_string());
+        }
+        read_info(&image_dir)?;
+        fs::remove_dir_all(&image_dir)
+            .map_err(|e| format!("Cannot remove {}: {e}", image_dir.display()))
+    }
 }
 
 pub fn read_info(project_dir: &Path) -> Result<ImageInfo, String> {
@@ -441,14 +574,152 @@ fn write_info(project_dir: &Path, info: &ImageInfo) -> Result<(), String> {
     fs::write(&path, text).map_err(|e| format!("Cannot write {}: {e}", path.display()))
 }
 
-/// Delete a project folder. Only folders with a valid `.perms/image.json` are removed.
+fn valid_project_name(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Project name cannot be empty.".to_string());
+    }
+    if name.starts_with('.') || name.eq_ignore_ascii_case("rebuilt") {
+        return Err(format!(
+            "Project name cannot start with a dot or be \"rebuilt\": {name}"
+        ));
+    }
+    if name.contains(|c| matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')) {
+        return Err(format!("Project name has invalid characters: {name}"));
+    }
+    Ok(name.to_string())
+}
+
+fn meta_path(dir: &Path) -> PathBuf {
+    dir.join(PROJECT_FILE)
+}
+
+fn read_project_meta(dir: &Path) -> Result<ProjectMeta, String> {
+    let path = meta_path(dir);
+    let text = fs::read_to_string(&path)
+        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    serde_json::from_str(&text).map_err(|e| format!("Bad project file {}: {e}", path.display()))
+}
+
+fn write_project_meta(dir: &Path, meta: &ProjectMeta) -> Result<(), String> {
+    let path = meta_path(dir);
+    let text = serde_json::to_string_pretty(meta).map_err(|e| e.to_string())?;
+    fs::write(&path, text).map_err(|e| format!("Cannot write {}: {e}", path.display()))
+}
+
+/// Return project metadata. Old single-image projects are moved into the new layout.
+fn ensure_project(dir: &Path) -> Result<ProjectMeta, String> {
+    let dir = fs::canonicalize(dir)
+        .map_err(|e| format!("Cannot open project folder {}: {e}", dir.display()))?;
+    if !dir.is_dir() {
+        return Err(format!("Not a project folder: {}", dir.display()));
+    }
+    if meta_path(&dir).is_file() {
+        return read_project_meta(&dir);
+    }
+    if !dir.join(PERMS_DIR).join(INFO_FILE).is_file() {
+        return Err(format!("Not a project folder: {}", dir.display()));
+    }
+
+    // Old layout: the unpacked image sits directly in the project folder.
+    let info = read_info(&dir)?;
+    let entries: Vec<PathBuf> = fs::read_dir(&dir)
+        .map_err(|e| format!("Cannot read {}: {e}", dir.display()))?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()) != Some(PROJECT_FILE))
+        .collect();
+    let sub = dir.join(&info.name);
+    if sub.exists() {
+        return Err(format!(
+            "Cannot move old project into the new layout: {} already exists",
+            sub.display()
+        ));
+    }
+    fs::create_dir(&sub).map_err(|e| format!("Cannot move old project: {e}"))?;
+    for path in entries {
+        let Some(file_name) = path.file_name() else {
+            continue;
+        };
+        if let Err(err) = fs::rename(&path, sub.join(file_name)) {
+            return Err(format!("Cannot move old project files: {err}"));
+        }
+    }
+    let fallback = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&info.name)
+        .to_string();
+    let meta = ProjectMeta {
+        name: fallback,
+        created: now_unix(),
+    };
+    write_project_meta(&dir, &meta)?;
+    Ok(meta)
+}
+
+fn project_summary(dir: &Path, meta: ProjectMeta) -> ProjectSummary {
+    let mut images = Vec::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            if let Ok(info) = read_info(&path) {
+                images.push(ProjectImage {
+                    dir: path.to_string_lossy().into_owned(),
+                    info,
+                });
+            }
+        }
+    }
+    images.sort_by(|a, b| a.info.name.cmp(&b.info.name));
+    ProjectSummary {
+        dir: dir.to_string_lossy().into_owned(),
+        name: meta.name,
+        created: meta.created,
+        size: folder_bytes(dir),
+        images,
+    }
+}
+
+fn folder_bytes(dir: &Path) -> u64 {
+    fn walk(dir: &Path, total: &mut u64) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                walk(&entry.path(), total);
+            } else if meta.is_file() {
+                *total += meta.len();
+            }
+        }
+    }
+    let mut total = 0;
+    walk(dir, &mut total);
+    total
+}
+
+/// Delete a project folder. Only folders with a project file or an image are removed.
 pub fn delete_project(project_dir: &Path) -> Result<(), String> {
     let project_dir = fs::canonicalize(project_dir)
         .map_err(|e| format!("Cannot open project folder {}: {e}", project_dir.display()))?;
     if !project_dir.is_dir() {
         return Err(format!("Not a project folder: {}", project_dir.display()));
     }
-    read_info(&project_dir)?;
+    if !meta_path(&project_dir).is_file()
+        && !project_dir.join(PERMS_DIR).join(INFO_FILE).is_file()
+    {
+        return Err(format!("Not a project folder: {}", project_dir.display()));
+    }
     if project_dir.parent().is_none() {
         return Err("Refusing to delete a filesystem root".to_string());
     }
@@ -465,16 +736,24 @@ pub fn list_projects(out_root: &Path) -> Vec<ProjectSummary> {
     let mut dirs: Vec<PathBuf> = entries
         .filter_map(|e| e.ok())
         .map(|e| e.path())
-        .filter(|p| p.is_dir() && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')))
+        .filter(|p| p.is_dir())
         .collect();
     dirs.sort();
     for dir in dirs {
-        if let Ok(info) = read_info(&dir) {
-            result.push(ProjectSummary {
-                dir: dir.to_string_lossy().into_owned(),
-                info,
-            });
+        let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') || name == "rebuilt" {
+            continue;
         }
+        let is_project = meta_path(&dir).is_file() || dir.join(PERMS_DIR).join(INFO_FILE).is_file();
+        if !is_project {
+            continue;
+        }
+        let Ok(meta) = ensure_project(&dir) else {
+            continue;
+        };
+        result.push(project_summary(&dir, meta));
     }
     result
 }
@@ -793,11 +1072,41 @@ mod tests {
         assert!(is_sparse(&read_head(&out_sparse, 4).unwrap()));
         let projects = list_projects(&out_root);
         assert_eq!(projects.len(), 1);
-        assert_eq!(projects[0].info.name, "system");
+        assert_eq!(projects[0].name, "system");
+        assert_eq!(projects[0].images.len(), 1);
+        assert_eq!(projects[0].images[0].info.name, "system");
 
-        // Delete the project from inside the tool.
-        delete_project(Path::new(&unpacked.dir)).unwrap();
-        assert!(!Path::new(&unpacked.dir).exists());
+        // Create a project, add the image, rename it, remove the image, delete the project.
+        let rom = kitchen.create_project(&out_root, "My ROM").unwrap();
+        assert_eq!(rom.name, "My ROM");
+        assert!(rom.images.is_empty());
+        assert!(kitchen.create_project(&out_root, "My ROM").is_err());
+        assert!(kitchen.create_project(&out_root, "../bad").is_err());
+        let added = kitchen.add_image(Path::new(&rom.dir), &img).unwrap();
+        assert_eq!(added.project_dir, rom.dir);
+        assert!(kitchen.add_image(Path::new(&rom.dir), &img).is_err());
+        kitchen
+            .rename_project(Path::new(&rom.dir), "Renamed ROM")
+            .unwrap();
+        let renamed_dir = out_root.join("Renamed ROM");
+        assert!(renamed_dir.is_dir());
+        assert!(!Path::new(&rom.dir).exists());
+        let listed = list_projects(&out_root);
+        let renamed = listed.iter().find(|p| p.name == "Renamed ROM").unwrap();
+        assert_eq!(renamed.images.len(), 1);
+        kitchen
+            .remove_image(&renamed_dir, &renamed_dir.join("system"))
+            .unwrap();
+        let listed = list_projects(&out_root);
+        let renamed = listed.iter().find(|p| p.name == "Renamed ROM").unwrap();
+        assert!(renamed.images.is_empty());
+        delete_project(&renamed_dir).unwrap();
+        assert!(!renamed_dir.exists());
+
+        // Delete the first project from inside the tool.
+        let first_project = out_root.join("system");
+        delete_project(&first_project).unwrap();
+        assert!(!first_project.exists());
         assert!(list_projects(&out_root).is_empty());
 
         let _ = fs::remove_dir_all(&tmp);

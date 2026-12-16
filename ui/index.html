@@ -30,6 +30,13 @@
             </svg>
             <span>Home</span>
           </button>
+          <button class="nav-item" data-view="projects" type="button">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+              <path d="M3 10h18" />
+            </svg>
+            <span>Projects</span>
+          </button>
           <button class="nav-item" data-view="unpack" type="button">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M12 3v9m0 0L8.5 8.5M12 12l3.5-3.5" />
@@ -77,7 +84,7 @@
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v9m0 0L8.5 8.5M12 12l3.5-3.5M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>
                   Unpack an image
                 </button>
-                <button id="btnGoRepack" class="btn outlined" type="button">Open repack options</button>
+                <button id="btnGoProjects" class="btn outlined" type="button">Manage projects</button>
               </div>
             </div>
             <div class="hero-art" aria-hidden="true">
@@ -97,12 +104,12 @@
               <strong id="statProjects">0</strong>
             </div>
             <div class="stat-card">
-              <span class="stat-label">Sparse images</span>
-              <strong id="statSparse">0</strong>
+              <span class="stat-label">Images</span>
+              <strong id="statImages">0</strong>
             </div>
             <div class="stat-card">
-              <span class="stat-label">Boot projects</span>
-              <strong id="statBoot">0</strong>
+              <span class="stat-label">Sparse images</span>
+              <strong id="statSparse">0</strong>
             </div>
           </div>
 
@@ -111,12 +118,36 @@
               <h3>Projects</h3>
               <p class="muted" id="workPath"></p>
             </div>
-            <button id="btnRefreshHome" class="btn tonal small" type="button">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 6.3M20 5v6h-6"/></svg>
-              Refresh
-            </button>
+            <div class="head-actions">
+              <button id="btnRefreshHome" class="btn tonal small" type="button">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 6.3M20 5v6h-6"/></svg>
+                Refresh
+              </button>
+            </div>
           </div>
           <div id="projectGrid" class="project-grid"></div>
+        </section>
+
+        <!-- Projects -->
+        <section id="view-projects" class="view">
+          <div class="section-head">
+            <div>
+              <h3>All projects</h3>
+              <p class="muted" id="projectsPath"></p>
+            </div>
+            <div class="head-actions">
+              <input id="projectSearch" class="search-input" type="text" placeholder="Search projects or images" autocomplete="off" spellcheck="false" />
+              <button id="btnRefreshProjects" class="btn tonal small" type="button">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 6.3M20 5v6h-6"/></svg>
+                Refresh
+              </button>
+              <button id="btnNewProject" class="btn filled small" type="button">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+                New project
+              </button>
+            </div>
+          </div>
+          <div id="projectsList" class="projects-list"></div>
         </section>
 
         <!-- Unpack -->
@@ -124,7 +155,7 @@
           <div class="card">
             <div class="card-head">
               <h2>Unpack an image</h2>
-              <p class="muted">Choose an image, then pick the work folder for the project.</p>
+              <p class="muted">Choose an image and a work folder. The image becomes a new project named after the image file.</p>
             </div>
 
             <div class="field">
@@ -161,22 +192,19 @@
             <div class="card-head">
               <h2>Permissions and SELinux</h2>
             </div>
-            <p class="muted">Each project gets a <code>.perms</code> folder with <code>fs_config</code> and <code>selinux_file_contexts</code>. Edit these files before you repack to change file owners, modes and labels.</p>
+            <p class="muted">Each unpacked image gets its own <code>.perms</code> folder with <code>fs_config</code> and <code>selinux_file_contexts</code>. Edit these files before you repack to change file owners, modes and labels. To add more images to one project, use the Projects page.</p>
           </div>
         </section>
 
         <!-- Repack -->
         <section id="view-repack" class="view">
           <div class="card">
-            <div class="card-head card-head-row">
-              <div>
-                <h2>Choose a project</h2>
-                <p class="muted">Pick an unpacked image to rebuild.</p>
-              </div>
-              <button id="btnDeleteProject" class="btn text small danger-text" type="button" disabled>Delete project</button>
+            <div class="card-head">
+              <h2>Choose an image</h2>
+              <p class="muted">Pick an unpacked image to rebuild.</p>
             </div>
             <div class="field">
-              <label for="repackProject">Project</label>
+              <label for="repackProject">Project and image</label>
               <select id="repackProject"></select>
             </div>
             <div id="repackDetails" class="details"></div>
@@ -256,9 +284,10 @@
       <div class="modal">
         <h3 id="confirmTitle">Delete project?</h3>
         <p id="confirmText" class="muted"></p>
+        <input id="confirmInput" class="modal-input hidden" type="text" autocomplete="off" spellcheck="false" />
         <div class="modal-actions">
           <button id="confirmCancel" class="btn text" type="button">Cancel</button>
-          <button id="confirmOk" class="btn danger" type="button">Delete</button>
+          <button id="confirmOk" class="btn filled" type="button">OK</button>
         </div>
       </div>
     </div>

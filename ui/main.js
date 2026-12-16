@@ -7,6 +7,7 @@ const logBox = $("log");
 const outInput = $("outDir");
 const imageInput = $("image");
 const projectGrid = $("projectGrid");
+const projectsList = $("projectsList");
 const repackSelect = $("repackProject");
 
 const VIEW_META = {
@@ -14,13 +15,17 @@ const VIEW_META = {
     title: "Home",
     subtitle: "Overview of your unpacked Android images.",
   },
+  projects: {
+    title: "Projects",
+    subtitle: "Create projects and manage their images.",
+  },
   unpack: {
     title: "Unpack",
     subtitle: "Choose an image and turn it into an editable project.",
   },
   repack: {
     title: "Repack",
-    subtitle: "Rebuild a project into an image with the options you want.",
+    subtitle: "Rebuild an image with the filesystem and compression you want.",
   },
 };
 
@@ -42,19 +47,26 @@ const ICON_PARTITION =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M7 9h10M7 13h6"/></svg>';
 const ICON_BOOT =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v8m0 0-3-3m3 3 3-3"/><rect x="5" y="13" width="14" height="8" rx="2.5"/></svg>';
+const ICON_FOLDER =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
 const ICON_DELETE =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M6 7l1 13h10l1-13M10 11v5M14 11v5"/></svg>';
+const ICON_PLUS =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>';
+const ICON_RENAME =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17v3z"/><path d="M13.5 6.5l3 3"/></svg>';
 
 const state = {
   defaults: null,
   projects: [],
   view: "home",
-  repackDir: "",
+  repackImage: "",
   fsType: "ext4",
   sparse: false,
   compress: "lz4",
   level: 0,
   busy: false,
+  search: "",
 };
 
 function escapeHtml(text) {
@@ -63,6 +75,30 @@ function escapeHtml(text) {
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;");
+}
+
+function formatBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let value = n / 1024;
+  let i = 0;
+  while (value >= 1024 && i < units.length - 1) {
+    value /= 1024;
+    i += 1;
+  }
+  return `${value >= 10 ? value.toFixed(0) : value.toFixed(1)} ${units[i]}`;
+}
+
+function formatDate(unix) {
+  if (!unix) return "";
+  const d = new Date(unix * 1000);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+}
+
+function imageCountLabel(count) {
+  return count === 1 ? "1 image" : `${count} images`;
 }
 
 let toastTimer = null;
@@ -101,8 +137,17 @@ function joinPath(dir, name) {
   return dir.replace(/[\\/]+$/, "") + sep + name;
 }
 
-function currentProject() {
-  return state.projects.find((p) => p.dir === state.repackDir) || null;
+function findProject(dir) {
+  return state.projects.find((p) => p.dir === dir) || null;
+}
+
+function currentImage() {
+  for (const project of state.projects) {
+    for (const image of project.images) {
+      if (image.dir === state.repackImage) return { project, image };
+    }
+  }
+  return null;
 }
 
 /* ---------- Navigation ---------- */
@@ -118,130 +163,222 @@ function setView(view) {
   const meta = VIEW_META[view] || VIEW_META.home;
   $("pageTitle").textContent = meta.title;
   $("pageSubtitle").textContent = meta.subtitle;
+  if (view === "home") {
+    renderHome();
+  }
+  if (view === "projects") {
+    renderProjects();
+  }
   if (view === "repack") {
     fillProjectSelect();
     refreshRepackOptions();
   }
-  if (view === "home") {
-    updateWorkPath();
-  }
 }
 
-function goRepack(dir) {
-  state.repackDir = dir;
+function goRepack(imageDir) {
+  state.repackImage = imageDir;
   setView("repack");
 }
 
-/* ---------- Projects ---------- */
+/* ---------- Home ---------- */
 
 function updateWorkPath() {
   $("workPath").textContent = workDir() ? `Work folder: ${workDir()}` : "";
+  $("projectsPath").textContent = workDir() ? `Work folder: ${workDir()}` : "";
 }
 
 function updateStats() {
   const projects = state.projects;
+  const images = projects.flatMap((p) => p.images);
   $("statProjects").textContent = String(projects.length);
-  $("statSparse").textContent = String(projects.filter((p) => p.info.sparse).length);
-  $("statBoot").textContent = String(projects.filter((p) => p.info.kind === "boot").length);
+  $("statImages").textContent = String(images.length);
+  $("statSparse").textContent = String(images.filter((img) => img.info.sparse).length);
 }
 
-function renderProjects() {
+function renderHome() {
   updateStats();
   updateWorkPath();
   if (!state.projects.length) {
     projectGrid.innerHTML = `
       <div class="empty-state">
         <strong>No projects yet</strong>
-        <span>Unpack an image to create your first project.</span>
-        <button class="btn tonal small" type="button" id="emptyUnpackBtn">Unpack an image</button>
+        <span>Unpack an image or create a project to get started.</span>
+        <div class="head-actions">
+          <button class="btn tonal small" type="button" id="emptyUnpackBtn">Unpack an image</button>
+          <button class="btn filled small" type="button" id="emptyCreateBtn">New project</button>
+        </div>
       </div>`;
-    const btn = $("emptyUnpackBtn");
-    if (btn) btn.addEventListener("click", () => setView("unpack"));
+    const unpackBtn = $("emptyUnpackBtn");
+    if (unpackBtn) unpackBtn.addEventListener("click", () => setView("unpack"));
+    const createBtn = $("emptyCreateBtn");
+    if (createBtn) createBtn.addEventListener("click", createProject);
     return;
   }
+
   projectGrid.innerHTML = state.projects
     .map((p) => {
-      const info = p.info;
-      const boot = info.kind === "boot";
+      const imageTags = p.images.length
+        ? p.images
+            .slice(0, 5)
+            .map(
+              (img) =>
+                `<span class="tag">${escapeHtml(img.info.name)} · ${escapeHtml(img.info.fs_type.toUpperCase())}</span>`
+            )
+            .join("") + (p.images.length > 5 ? `<span class="tag">+${p.images.length - 5}</span>` : "")
+        : '<span class="muted">No images yet.</span>';
+      const firstImage = p.images[0];
       return `
       <article class="project-card">
         <div class="project-top">
-          <div class="project-badge ${boot ? "boot" : ""}">${boot ? ICON_BOOT : ICON_PARTITION}</div>
+          <div class="project-badge">${ICON_FOLDER}</div>
           <div class="project-title">
-            <h3>${escapeHtml(info.name)}</h3>
+            <h3>${escapeHtml(p.name)}</h3>
             <div class="chips-row">
-              <span class="tag">${escapeHtml(info.fs_type.toUpperCase())}</span>
-              ${info.sparse ? '<span class="tag sparse-tag">SPARSE</span>' : ""}
+              <span class="tag">${imageCountLabel(p.images.length)}</span>
+              <span class="tag">${escapeHtml(formatBytes(p.size))}</span>
             </div>
           </div>
         </div>
+        <div class="chips-row">${imageTags}</div>
         <div class="project-paths">
           <span title="${escapeHtml(p.dir)}">Folder: ${escapeHtml(p.dir)}</span>
-          <span title="${escapeHtml(info.source)}">Source: ${escapeHtml(info.source || "-")}</span>
         </div>
         <div class="project-actions">
-          <button class="btn text small danger-text" type="button" data-delete="${escapeHtml(p.dir)}" title="Delete this project">${ICON_DELETE}Delete</button>
-          <button class="btn tonal small" type="button" data-repack="${escapeHtml(p.dir)}">Repack</button>
+          <button class="btn text small danger-text" type="button" data-delete="${escapeHtml(p.dir)}">${ICON_DELETE}Delete</button>
+          <button class="btn tonal small" type="button" data-manage="${escapeHtml(p.dir)}">Open</button>
+          <button class="btn tonal small" type="button" data-repack-first="${escapeHtml(firstImage ? firstImage.dir : "")}" ${firstImage ? "" : "disabled"}>Repack</button>
         </div>
       </article>`;
     })
     .join("");
 
-  projectGrid.querySelectorAll("[data-repack]").forEach((btn) => {
-    btn.addEventListener("click", () => goRepack(btn.dataset.repack));
-  });
   projectGrid.querySelectorAll("[data-delete]").forEach((btn) => {
     btn.addEventListener("click", () => deleteProject(btn.dataset.delete));
   });
-}
-
-/* ---------- Delete project ---------- */
-
-let confirmResolve = null;
-
-function openConfirm(title, text, okLabel) {
-  return new Promise((resolve) => {
-    confirmResolve = resolve;
-    $("confirmTitle").textContent = title;
-    $("confirmText").textContent = text;
-    $("confirmOk").textContent = okLabel;
-    $("confirmModal").classList.remove("hidden");
-    $("confirmCancel").focus();
+  projectGrid.querySelectorAll("[data-manage]").forEach((btn) => {
+    btn.addEventListener("click", () => setView("projects"));
+  });
+  projectGrid.querySelectorAll("[data-repack-first]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (btn.dataset.repackFirst) goRepack(btn.dataset.repackFirst);
+    });
   });
 }
 
-function closeConfirm(result) {
-  $("confirmModal").classList.add("hidden");
-  if (confirmResolve) {
-    const resolve = confirmResolve;
-    confirmResolve = null;
-    resolve(result);
-  }
+/* ---------- Projects page ---------- */
+
+function projectMatches(project, query) {
+  if (!query) return true;
+  const haystack = [
+    project.name,
+    project.dir,
+    ...project.images.flatMap((img) => [img.info.name, img.info.fs_type, img.info.source]),
+  ]
+    .join(" ")
+    .toLowerCase();
+  return haystack.includes(query);
 }
 
-async function deleteProject(dir) {
-  const project = state.projects.find((p) => p.dir === dir);
-  if (!project || state.busy) return;
-  const ok = await openConfirm(
-    "Delete project?",
-    `This deletes the project folder and all its files:\n${project.dir}`,
-    "Delete project"
-  );
-  if (!ok) return;
-  setBusy(true);
-  try {
-    await invoke("delete_project", { projectDir: project.dir });
-    if (state.repackDir === project.dir) state.repackDir = "";
-    appendLog(`Deleted project ${project.info.name} (${project.dir})`, "log-ok");
-    await scanProjects();
-    toast(`Deleted ${project.info.name}`);
-  } catch (err) {
-    appendLog(String(err), "log-err");
-    toast("Delete failed. See the activity log.", true);
-  } finally {
-    setBusy(false);
+function renderProjects() {
+  updateWorkPath();
+  const query = state.search.trim().toLowerCase();
+  const projects = state.projects.filter((p) => projectMatches(p, query));
+
+  if (!projects.length) {
+    projectsList.innerHTML = `
+      <div class="empty-state">
+        <strong>${state.projects.length ? "No matching projects" : "No projects yet"}</strong>
+        <span>${state.projects.length ? "Try another search." : "Create a project, then add images to it with the file picker."}</span>
+        ${state.projects.length ? "" : '<button class="btn filled small" type="button" id="emptyNewProject">New project</button>'}
+      </div>`;
+    const newBtn = $("emptyNewProject");
+    if (newBtn) newBtn.addEventListener("click", createProject);
+    return;
   }
+
+  projectsList.innerHTML = projects
+    .map((p) => {
+      const images = p.images.length
+        ? p.images
+            .map((img) => {
+              const info = img.info;
+              const boot = info.kind === "boot";
+              return `
+              <div class="image-row">
+                <div class="image-main">
+                  <div class="project-badge small ${boot ? "boot" : ""}">${boot ? ICON_BOOT : ICON_PARTITION}</div>
+                  <div class="image-text">
+                    <strong>${escapeHtml(info.name)}</strong>
+                    <div class="chips-row">
+                      <span class="tag">${escapeHtml(info.fs_type.toUpperCase())}</span>
+                      ${info.sparse ? '<span class="tag sparse-tag">SPARSE</span>' : ""}
+                      ${boot ? "" : `<span class="tag">${escapeHtml(info.mount_point || "/")}</span>`}
+                    </div>
+                    <span class="image-src" title="${escapeHtml(info.source || "")}">Source: ${escapeHtml(info.source || "-")}</span>
+                  </div>
+                </div>
+                <div class="image-actions">
+                  <button class="btn tonal small" type="button" data-repack-image="${escapeHtml(img.dir)}">Repack</button>
+                  <button class="btn text small danger-text" type="button" data-remove-image="${escapeHtml(img.dir)}" data-project="${escapeHtml(p.dir)}">${ICON_DELETE}Remove</button>
+                </div>
+              </div>`;
+            })
+            .join("")
+        : '<div class="image-empty">No images yet. Use "Add image" to unpack an image into this project.</div>';
+
+      return `
+      <article class="project-card project-manage-card">
+        <div class="project-manage-head">
+          <div class="project-top">
+            <div class="project-badge">${ICON_FOLDER}</div>
+            <div class="project-title">
+              <h3>${escapeHtml(p.name)}</h3>
+              <div class="chips-row">
+                <span class="tag">${imageCountLabel(p.images.length)}</span>
+                <span class="tag">${escapeHtml(formatBytes(p.size))}</span>
+                ${p.created ? `<span class="tag">${escapeHtml(formatDate(p.created))}</span>` : ""}
+              </div>
+            </div>
+          </div>
+          <div class="project-actions">
+            <button class="btn text small" type="button" data-open-folder="${escapeHtml(p.dir)}" title="Open this project folder in the file manager">Open folder</button>
+            <button class="btn text small" type="button" data-rename="${escapeHtml(p.dir)}">${ICON_RENAME}Rename</button>
+            <button class="btn text small danger-text" type="button" data-delete-project="${escapeHtml(p.dir)}">${ICON_DELETE}Delete project</button>
+          </div>
+        </div>
+        <div class="project-paths">
+          <span title="${escapeHtml(p.dir)}">Folder: ${escapeHtml(p.dir)}</span>
+        </div>
+        <div class="image-list">${images}</div>
+        <div class="project-actions left">
+          <button class="btn tonal small" type="button" data-add-image="${escapeHtml(p.dir)}">${ICON_PLUS}Add image</button>
+          <span class="small-note">Pick system, vendor, product, boot or other images for this project.</span>
+        </div>
+      </article>`;
+    })
+    .join("");
+
+  projectsList.querySelectorAll("[data-repack-image]").forEach((btn) => {
+    btn.addEventListener("click", () => goRepack(btn.dataset.repackImage));
+  });
+  projectsList.querySelectorAll("[data-remove-image]").forEach((btn) => {
+    btn.addEventListener("click", () => removeImage(btn.dataset.project, btn.dataset.removeImage));
+  });
+  projectsList.querySelectorAll("[data-add-image]").forEach((btn) => {
+    btn.addEventListener("click", () => addImage(btn.dataset.addImage));
+  });
+  projectsList.querySelectorAll("[data-open-folder]").forEach((btn) => {
+    btn.addEventListener("click", () => openFolder(btn.dataset.openFolder));
+  });
+  projectsList.querySelectorAll("[data-rename]").forEach((btn) => {
+    btn.addEventListener("click", () => renameProject(btn.dataset.rename));
+  });
+  projectsList.querySelectorAll("[data-delete-project]").forEach((btn) => {
+    btn.addEventListener("click", () => deleteProject(btn.dataset.deleteProject));
+  });
 }
+
+/* ---------- Project actions ---------- */
 
 async function scanProjects() {
   if (!invoke) return;
@@ -249,10 +386,10 @@ async function scanProjects() {
   if (!dir) return;
   try {
     state.projects = await invoke("scan_projects", { outDir: dir });
-    if (state.repackDir && !state.projects.some((p) => p.dir === state.repackDir)) {
-      state.repackDir = "";
-    }
-    renderProjects();
+    const exists = state.projects.some((p) => p.images.some((img) => img.dir === state.repackImage));
+    if (!exists) state.repackImage = "";
+    renderHome();
+    if (state.view === "projects") renderProjects();
     if (state.view === "repack") {
       fillProjectSelect();
       refreshRepackOptions();
@@ -262,53 +399,260 @@ async function scanProjects() {
   }
 }
 
+async function createProject() {
+  if (state.busy) return;
+  const name = await openPrompt(
+    "New project",
+    "Give the project a name. You can add images to it after it is created.",
+    "My ROM",
+    "",
+    "Create project"
+  );
+  if (name === null) return;
+  setBusy(true);
+  try {
+    const project = await invoke("create_project", { outDir: workDir(), name });
+    appendLog(`Created project "${project.name}" at ${project.dir}`, "log-ok");
+    await scanProjects();
+    setView("projects");
+    toast(`Created project ${project.name}`);
+  } catch (err) {
+    appendLog(String(err), "log-err");
+    toast("Could not create the project. See the activity log.", true);
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function addImage(projectDir) {
+  if (!invoke || state.busy) return;
+  let image;
+  try {
+    image = await invoke("pick_image", { title: "Choose an image to add to the project" });
+  } catch (err) {
+    appendLog(String(err), "log-err");
+    return;
+  }
+  if (!image) return;
+  const project = findProject(projectDir);
+  setBusy(true);
+  appendLog(`Adding ${image} to project "${project ? project.name : projectDir}" ...`);
+  try {
+    const result = await invoke("add_image", { projectDir, image });
+    appendLog(result.log);
+    appendLog(`Added ${result.info.name} (${result.info.fs_type}) to the project`, "log-ok");
+    await scanProjects();
+    toast(`Added ${result.info.name}.img`);
+  } catch (err) {
+    appendLog(String(err), "log-err");
+    toast("Could not add the image. See the activity log.", true);
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function removeImage(projectDir, imageDir) {
+  if (state.busy) return;
+  const project = findProject(projectDir);
+  const image = project ? project.images.find((img) => img.dir === imageDir) : null;
+  const ok = await openConfirm(
+    "Remove image?",
+    `This removes "${image ? image.info.name : imageDir}" from the project and deletes its files:\n${imageDir}`,
+    "Remove image",
+    true
+  );
+  if (!ok) return;
+  setBusy(true);
+  try {
+    await invoke("remove_image", { projectDir, imageDir });
+    appendLog(`Removed image ${image ? image.info.name : imageDir} from project`, "log-ok");
+    await scanProjects();
+    toast("Removed image from project");
+  } catch (err) {
+    appendLog(String(err), "log-err");
+    toast("Could not remove the image. See the activity log.", true);
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function renameProject(projectDir) {
+  if (state.busy) return;
+  const project = findProject(projectDir);
+  if (!project) return;
+  const name = await openPrompt(
+    "Rename project",
+    "Enter a new name for the project folder and title.",
+    "Project name",
+    project.name,
+    "Rename"
+  );
+  if (name === null) return;
+  if (name.trim() === project.name) return;
+  setBusy(true);
+  try {
+    await invoke("rename_project", { projectDir, newName: name });
+    appendLog(`Renamed project "${project.name}" to "${name.trim()}"`, "log-ok");
+    await scanProjects();
+    toast("Renamed project");
+  } catch (err) {
+    appendLog(String(err), "log-err");
+    toast("Could not rename the project. See the activity log.", true);
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function deleteProject(projectDir) {
+  if (state.busy) return;
+  const project = findProject(projectDir);
+  if (!project) return;
+  const ok = await openConfirm(
+    "Delete project?",
+    `This deletes the project "${project.name}" (${imageCountLabel(project.images.length)}) and all its files:\n${project.dir}`,
+    "Delete project",
+    true
+  );
+  if (!ok) return;
+  setBusy(true);
+  try {
+    await invoke("delete_project", { projectDir: project.dir });
+    if (state.repackImage && state.repackImage.startsWith(project.dir)) state.repackImage = "";
+    appendLog(`Deleted project "${project.name}" (${project.dir})`, "log-ok");
+    await scanProjects();
+    toast(`Deleted project ${project.name}`);
+  } catch (err) {
+    appendLog(String(err), "log-err");
+    toast("Could not delete the project. See the activity log.", true);
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function openFolder(path) {
+  try {
+    await invoke("open_folder", { path });
+  } catch (err) {
+    appendLog(String(err), "log-err");
+  }
+}
+
+/* ---------- Dialog ---------- */
+
+let modalResolve = null;
+let modalMode = "confirm";
+
+function openModal({ title, text, okLabel, danger, input }) {
+  return new Promise((resolve) => {
+    modalResolve = resolve;
+    modalMode = input ? "prompt" : "confirm";
+    $("confirmTitle").textContent = title;
+    const textEl = $("confirmText");
+    textEl.textContent = text || "";
+    textEl.classList.toggle("hidden", !text);
+    const okBtn = $("confirmOk");
+    okBtn.textContent = okLabel || "OK";
+    okBtn.classList.toggle("danger", !!danger);
+    okBtn.classList.toggle("filled", !danger);
+    const inp = $("confirmInput");
+    inp.classList.toggle("hidden", !input);
+    if (input) {
+      inp.placeholder = input.placeholder || "";
+      inp.value = input.value || "";
+    }
+    $("confirmModal").classList.remove("hidden");
+    if (input) {
+      setTimeout(() => {
+        inp.focus();
+        inp.select();
+      }, 0);
+    } else {
+      $("confirmCancel").focus();
+    }
+  });
+}
+
+function openConfirm(title, text, okLabel, danger) {
+  return openModal({ title, text, okLabel, danger });
+}
+
+function openPrompt(title, text, placeholder, value, okLabel) {
+  return openModal({ title, text, okLabel, input: { placeholder, value } });
+}
+
+function closeModal(accepted) {
+  const mode = modalMode;
+  const value = $("confirmInput").value;
+  const resolve = modalResolve;
+  modalResolve = null;
+  $("confirmModal").classList.add("hidden");
+  if (!resolve) return;
+  if (mode === "prompt") resolve(accepted ? value : null);
+  else resolve(!!accepted);
+}
+
 /* ---------- Repack ---------- */
 
 function fillProjectSelect() {
-  const options = state.projects
-    .map((p) => `<option value="${escapeHtml(p.dir)}">${escapeHtml(p.info.name)} (${escapeHtml(p.info.fs_type)})</option>`)
+  const groups = state.projects
+    .filter((p) => p.images.length)
+    .map((p) => {
+      const options = p.images
+        .map(
+          (img) =>
+            `<option value="${escapeHtml(img.dir)}">${escapeHtml(img.info.name)} (${escapeHtml(img.info.fs_type.toUpperCase())})</option>`
+        )
+        .join("");
+      return `<optgroup label="${escapeHtml(p.name)}">${options}</optgroup>`;
+    })
     .join("");
-  repackSelect.innerHTML =
-    `<option value="">Choose a project…</option>` + options;
+  repackSelect.innerHTML = `<option value="">Choose an image…</option>` + groups;
 
-  if (!state.repackDir || !state.projects.some((p) => p.dir === state.repackDir)) {
-    state.repackDir = state.projects.length ? state.projects[0].dir : "";
+  const exists = state.projects.some((p) => p.images.some((img) => img.dir === state.repackImage));
+  if (!exists) {
+    const first = state.projects.flatMap((p) => p.images)[0];
+    state.repackImage = first ? first.dir : "";
   }
-  repackSelect.value = state.repackDir;
+  repackSelect.value = state.repackImage;
 }
 
 function loadProjectDefaults() {
-  const project = currentProject();
-  if (!project) {
+  const cur = currentImage();
+  if (!cur) {
     state.fsType = "ext4";
     state.sparse = false;
     return;
   }
-  state.fsType = project.info.fs_type;
-  state.sparse = !!project.info.sparse;
+  state.fsType = cur.image.info.kind === "boot" ? "ext4" : cur.image.info.fs_type;
+  state.sparse = !!cur.image.info.sparse;
 }
 
 function renderDetails() {
-  const project = currentProject();
+  const cur = currentImage();
   const details = $("repackDetails");
-  if (!project) {
+  if (!cur) {
     details.innerHTML = "";
     return;
   }
-  const info = project.info;
+  const info = cur.image.info;
   details.innerHTML = `
+    <span class="detail-pill">Project: ${escapeHtml(cur.project.name)}</span>
+    <span class="detail-pill">Image: ${escapeHtml(info.name)}</span>
     <span class="detail-pill">Type: ${escapeHtml(info.fs_type.toUpperCase())}</span>
     <span class="detail-pill">${info.sparse ? "Sparse source" : "Raw source"}</span>
     <span class="detail-pill">Mount: <code>${escapeHtml(info.mount_point || "-")}</code></span>
-    <span class="detail-pill">Folder: <code>${escapeHtml(project.dir)}</code></span>`;
+    <span class="detail-pill">Folder: <code>${escapeHtml(cur.image.dir)}</code></span>`;
 }
 
 function renderFsChips() {
   const wrap = $("fsChips");
-  const project = currentProject();
+  const cur = currentImage();
   wrap.innerHTML = FS_TYPES.map((fs) => {
     const selected = fs.id === state.fsType;
-    const suffix = project && fs.id === project.info.fs_type ? " <small>(original)</small>" : "";
+    const suffix =
+      cur && cur.image.info.kind !== "boot" && fs.id === cur.image.info.fs_type
+        ? " <small>(original)</small>"
+        : "";
     return `<button type="button" class="chip ${selected ? "selected" : ""}" data-fs="${fs.id}">${fs.label}${suffix}</button>`;
   }).join("");
   wrap.querySelectorAll("[data-fs]").forEach((btn) => {
@@ -342,21 +686,21 @@ function renderCompressChips() {
 }
 
 function refreshRepackOptions() {
-  const project = currentProject();
-  const boot = project && project.info.kind === "boot";
+  const cur = currentImage();
+  const boot = !!(cur && cur.image.info.kind === "boot");
 
   renderDetails();
 
   $("bootNote").classList.toggle("hidden", !boot);
   $("fsSection").classList.toggle("hidden", !!boot);
-  $("optionsHint").textContent = project
+  $("optionsHint").textContent = cur
     ? boot
       ? "Boot image project."
       : "Choose filesystem, sparse mode and EROFS compression."
-    : "Pick a project first.";
+    : "Pick an image first.";
 
-  const output = project
-    ? joinPath(joinPath(workDir(), "rebuilt"), `${project.info.name}.img`)
+  const output = cur
+    ? joinPath(joinPath(workDir(), "rebuilt"), `${cur.image.info.name}.img`)
     : "-";
   $("repackOutput").textContent = output;
 
@@ -387,19 +731,17 @@ function refreshRepackOptions() {
 
 function updateRepackButton() {
   const btn = $("btnRepack");
-  if (btn) btn.disabled = state.busy || !currentProject();
-  const del = $("btnDeleteProject");
-  if (del) del.disabled = state.busy || !currentProject();
+  if (btn) btn.disabled = state.busy || !currentImage();
 }
 
 async function repack() {
-  const project = currentProject();
-  if (!project) {
-    toast("Choose a project first.", true);
+  const cur = currentImage();
+  if (!cur) {
+    toast("Choose an image first.", true);
     return;
   }
   const output = $("repackOutput").textContent;
-  const boot = project.info.kind === "boot";
+  const boot = cur.image.info.kind === "boot";
   const options = boot
     ? {}
     : {
@@ -412,10 +754,10 @@ async function repack() {
             : undefined,
       };
   setBusy(true);
-  appendLog(`Repacking ${project.info.name} -> ${output} ...`);
+  appendLog(`Repacking ${cur.project.name} / ${cur.image.info.name} -> ${output} ...`);
   try {
     const log = await invoke("repack_image", {
-      projectDir: project.dir,
+      projectDir: cur.image.dir,
       output,
       options,
     });
@@ -423,10 +765,12 @@ async function repack() {
     const summary = boot
       ? "boot"
       : `${state.fsType.toUpperCase()}${state.sparse ? " sparse" : ""}${
-          state.fsType === "erofs" ? ` / ${state.compress}${state.compress !== "lz4" ? ` level ${state.level}` : ""}` : ""
+          state.fsType === "erofs"
+            ? ` / ${state.compress}${state.compress !== "lz4" ? ` level ${state.level}` : ""}`
+            : ""
         }`;
     appendLog(`Repacked to ${output} (${summary})`, "log-ok");
-    toast(`Repacked ${project.info.name}.img`);
+    toast(`Repacked ${cur.image.info.name}.img`);
   } catch (err) {
     appendLog(String(err), "log-err");
     toast("Repack failed. See the activity log.", true);
@@ -453,9 +797,12 @@ async function unpack() {
   try {
     const result = await invoke("unpack_image", { image, outDir });
     appendLog(result.log);
-    appendLog(`Unpacked to ${result.dir} (.perms has fs_config and selinux_file_contexts)`, "log-ok");
+    appendLog(
+      `Unpacked to ${result.dir} (.perms has fs_config and selinux_file_contexts)`,
+      "log-ok"
+    );
     imageInput.value = "";
-    state.repackDir = result.dir;
+    state.repackImage = result.dir;
     await scanProjects();
     toast(`Unpacked ${result.info.name}`);
     setView("repack");
@@ -470,7 +817,7 @@ async function unpack() {
 async function pickImage() {
   if (!invoke) return;
   try {
-    const path = await invoke("pick_image");
+    const path = await invoke("pick_image", { title: "Choose an image to unpack" });
     if (path) imageInput.value = path;
   } catch (err) {
     appendLog(String(err), "log-err");
@@ -512,8 +859,10 @@ document.querySelectorAll(".nav-item[data-view]").forEach((btn) => {
 });
 
 $("btnGoUnpack").addEventListener("click", () => setView("unpack"));
-$("btnGoRepack").addEventListener("click", () => setView("repack"));
+$("btnGoProjects").addEventListener("click", () => setView("projects"));
 $("btnRefreshHome").addEventListener("click", scanProjects);
+$("btnRefreshProjects").addEventListener("click", scanProjects);
+$("btnNewProject").addEventListener("click", createProject);
 $("btnUnpack").addEventListener("click", unpack);
 $("btnPickImage").addEventListener("click", pickImage);
 $("btnPickFolder").addEventListener("click", pickFolder);
@@ -521,19 +870,26 @@ $("btnRepack").addEventListener("click", repack);
 $("btnClearLog").addEventListener("click", () => (logBox.textContent = ""));
 $("themeToggle").addEventListener("click", toggleTheme);
 
-$("confirmCancel").addEventListener("click", () => closeConfirm(false));
-$("confirmOk").addEventListener("click", () => closeConfirm(true));
+$("confirmCancel").addEventListener("click", () => closeModal(false));
+$("confirmOk").addEventListener("click", () => closeModal(true));
 $("confirmModal").addEventListener("click", (e) => {
-  if (e.target === $("confirmModal")) closeConfirm(false);
+  if (e.target === $("confirmModal")) closeModal(false);
+});
+$("confirmInput").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    closeModal(true);
+  }
 });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && !$("confirmModal").classList.contains("hidden")) {
-    closeConfirm(false);
+    closeModal(false);
   }
 });
-$("btnDeleteProject").addEventListener("click", () => {
-  const project = currentProject();
-  if (project) deleteProject(project.dir);
+
+$("projectSearch").addEventListener("input", (e) => {
+  state.search = e.target.value;
+  renderProjects();
 });
 
 imageInput.addEventListener("keydown", (e) => {
@@ -543,7 +899,7 @@ imageInput.addEventListener("keydown", (e) => {
 outInput.addEventListener("change", scanProjects);
 
 repackSelect.addEventListener("change", () => {
-  state.repackDir = repackSelect.value;
+  state.repackImage = repackSelect.value;
   loadProjectDefaults();
   refreshRepackOptions();
 });
