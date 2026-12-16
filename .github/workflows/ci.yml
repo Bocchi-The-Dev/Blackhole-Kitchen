@@ -66,6 +66,12 @@ jobs:
             useradd -m builder
             chown -R builder:builder packaging/arch
             su builder -c "cd packaging/arch && makepkg -d -f"
+            mkdir -p pages/arch/x86_64
+            cp packaging/arch/*.pkg.tar.zst pages/arch/x86_64/
+            cd pages/arch/x86_64
+            repo-add -R blackhole-kitchen.db.tar.gz *.pkg.tar.zst
+            cp -f blackhole-kitchen.db.tar.gz blackhole-kitchen.db
+            cp -f blackhole-kitchen.files.tar.gz blackhole-kitchen.files
           '
 
       - name: Upload Arch artifact
@@ -74,6 +80,31 @@ jobs:
           name: blackhole-kitchen-arch
           path: packaging/arch/*.pkg.tar.zst
           if-no-files-found: error
+
+      - name: Upload Pages artifact
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: pages
+
+  deploy-arch-repo:
+    name: Publish Arch repository (GitHub Pages)
+    needs: arch
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
 
   windows:
     name: Build (Windows)

@@ -29,6 +29,22 @@ The app is in `src-tauri/` (Rust). The UI is plain HTML, CSS and JS in `ui/`. It
 - Choose raw or sparse output for filesystem images.
 - For EROFS, choose the compression algorithm (LZ4, LZ4 HC, Zstd, LZMA, Deflate) and level.
 
+### Arch Linux package
+
+CI builds the Arch package and publishes a pacman repository on GitHub Pages.
+Add this to `/etc/pacman.conf`:
+
+```ini
+[blackhole-kitchen]
+Server = https://bocchi-the-dev.github.io/Blackhole-Kitchen/arch/x86_64
+```
+
+Then install with:
+
+```sh
+sudo pacman -Sy blackhole-kitchen
+```
+
 ### `.perms` folder
 
 Each unpacked image folder has a `.perms` folder:
