@@ -4,6 +4,16 @@ use kitchen::{
     delete_project as remove_project, list_projects, resolve_bin_dir, Kitchen, ProjectSummary,
     RepackOptions, UnpackResult,
 };
+
+async fn blocking<T, F>(f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| format!("Task failed: {e}"))?
+}
 use std::path::PathBuf;
 use tauri::Manager;
 use tauri_plugin_dialog::DialogExt;
@@ -52,85 +62,89 @@ async fn pick_folder(app: tauri::AppHandle, title: Option<String>) -> Option<Str
 }
 
 #[tauri::command]
-fn unpack_image(
-    state: tauri::State<AppState>,
+async fn unpack_image(
+    state: tauri::State<'_, AppState>,
     image: String,
     out_dir: String,
 ) -> Result<UnpackResult, String> {
-    state.kitchen.unpack(
-        PathBuf::from(image.trim()).as_path(),
-        PathBuf::from(out_dir.trim()).as_path(),
-    )
+    let kitchen = state.kitchen.clone();
+    let image = PathBuf::from(image.trim());
+    let out_dir = PathBuf::from(out_dir.trim());
+    blocking(move || kitchen.unpack(&image, &out_dir)).await
 }
 
 #[tauri::command]
-fn repack_image(
-    state: tauri::State<AppState>,
+async fn repack_image(
+    state: tauri::State<'_, AppState>,
     project_dir: String,
     output: String,
     options: Option<RepackOptions>,
 ) -> Result<String, String> {
-    state.kitchen.repack(
-        PathBuf::from(project_dir.trim()).as_path(),
-        PathBuf::from(output.trim()).as_path(),
-        &options.unwrap_or_default(),
-    )
+    let kitchen = state.kitchen.clone();
+    let project_dir = PathBuf::from(project_dir.trim());
+    let output = PathBuf::from(output.trim());
+    let options = options.unwrap_or_default();
+    blocking(move || kitchen.repack(&project_dir, &output, &options)).await
 }
 
 #[tauri::command]
-fn scan_projects(out_dir: String) -> Vec<ProjectSummary> {
-    list_projects(PathBuf::from(out_dir.trim()).as_path())
+async fn scan_projects(out_dir: String) -> Vec<ProjectSummary> {
+    let out_dir = PathBuf::from(out_dir.trim());
+    blocking(move || Ok(list_projects(&out_dir)))
+        .await
+        .unwrap_or_default()
 }
 
 #[tauri::command]
-fn create_project(
-    state: tauri::State<AppState>,
+async fn create_project(
+    state: tauri::State<'_, AppState>,
     out_dir: String,
     name: String,
 ) -> Result<ProjectSummary, String> {
-    state
-        .kitchen
-        .create_project(PathBuf::from(out_dir.trim()).as_path(), &name)
+    let kitchen = state.kitchen.clone();
+    let out_dir = PathBuf::from(out_dir.trim());
+    blocking(move || kitchen.create_project(&out_dir, &name)).await
 }
 
 #[tauri::command]
-fn delete_project(project_dir: String) -> Result<(), String> {
-    remove_project(PathBuf::from(project_dir.trim()).as_path())
+async fn delete_project(project_dir: String) -> Result<(), String> {
+    let project_dir = PathBuf::from(project_dir.trim());
+    blocking(move || remove_project(&project_dir)).await
 }
 
 #[tauri::command]
-fn rename_project(
-    state: tauri::State<AppState>,
+async fn rename_project(
+    state: tauri::State<'_, AppState>,
     project_dir: String,
     new_name: String,
 ) -> Result<(), String> {
-    state
-        .kitchen
-        .rename_project(PathBuf::from(project_dir.trim()).as_path(), &new_name)
+    let kitchen = state.kitchen.clone();
+    let project_dir = PathBuf::from(project_dir.trim());
+    blocking(move || kitchen.rename_project(&project_dir, &new_name)).await
 }
 
 #[tauri::command]
-fn add_image(
-    state: tauri::State<AppState>,
+async fn add_image(
+    state: tauri::State<'_, AppState>,
     project_dir: String,
     image: String,
 ) -> Result<UnpackResult, String> {
-    state.kitchen.add_image(
-        PathBuf::from(project_dir.trim()).as_path(),
-        PathBuf::from(image.trim()).as_path(),
-    )
+    let kitchen = state.kitchen.clone();
+    let project_dir = PathBuf::from(project_dir.trim());
+    let image = PathBuf::from(image.trim());
+    blocking(move || kitchen.add_image(&project_dir, &image)).await
 }
 
 #[tauri::command]
-fn remove_image(
-    state: tauri::State<AppState>,
+async fn remove_image(
+    state: tauri::State<'_, AppState>,
     project_dir: String,
     image_dir: String,
 ) -> Result<(), String> {
-    state.kitchen.remove_image(
-        PathBuf::from(project_dir.trim()).as_path(),
-        PathBuf::from(image_dir.trim()).as_path(),
-    )
+    let kitchen = state.kitchen.clone();
+    let project_dir = PathBuf::from(project_dir.trim());
+    let image_dir = PathBuf::from(image_dir.trim());
+    blocking(move || kitchen.remove_image(&project_dir, &image_dir)).await
 }
 
 #[tauri::command]

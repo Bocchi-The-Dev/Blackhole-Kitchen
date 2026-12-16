@@ -72,6 +72,7 @@ pub struct RepackOptions {
     pub erofs_level: Option<u32>,
 }
 
+#[derive(Clone)]
 pub struct Kitchen {
     bin_dir: PathBuf,
 }
