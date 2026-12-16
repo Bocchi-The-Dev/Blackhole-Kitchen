@@ -49,6 +49,32 @@ jobs:
           path: src-tauri/target/release/bundle/deb/*.deb
           if-no-files-found: error
 
+  arch:
+    name: Build (Arch Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Arch package
+        run: |
+          docker run --rm -v "$PWD":/src -w /src archlinux:latest bash -euxo pipefail -c '
+            pacman -Syu --noconfirm --needed base-devel git rust nodejs npm \
+              webkit2gtk-4.1 gtk3 libappindicator-gtk3 librsvg openssl curl wget \
+              file libxdo pkgconf zstd
+            npm ci
+            npm run build -- --no-bundle
+            useradd -m builder
+            chown -R builder:builder packaging/arch
+            su builder -c "cd packaging/arch && makepkg -d -f"
+          '
+
+      - name: Upload Arch artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: blackhole-kitchen-arch
+          path: packaging/arch/*.pkg.tar.zst
+          if-no-files-found: error
+
   windows:
     name: Build (Windows)
     runs-on: windows-latest

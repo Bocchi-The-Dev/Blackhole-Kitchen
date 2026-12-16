@@ -582,6 +582,9 @@ pub fn resolve_bin_dir(resource_dir: Option<&Path>) -> PathBuf {
     if let Some(res) = resource_dir {
         candidates.push(res.join("binaries").join(&platform));
         candidates.push(res.join("binaries"));
+        // Tauri bundle keeps the relative "../binaries" prefix as "_up_".
+        candidates.push(res.join("_up_").join("binaries").join(&platform));
+        candidates.push(res.join("_up_").join("binaries"));
     }
     if let Ok(exe) = std::env::current_exe() {
         let mut dir = exe.parent().map(|p| p.to_path_buf());

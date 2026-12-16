@@ -1,1 +1,66 @@
 # Blackhole-Kitchen
+
+Android image kitchen with a Tauri (Rust + web UI) interface.
+
+Supported images:
+
+| Image | Unpack | Repack |
+| --- | --- | --- |
+| `system.img`, `system_ext.img`, `product.img`, `vendor.img`, `vendor_dlkm.img` (ext4, erofs, f2fs, raw or sparse) | yes | yes |
+| `boot.img`, `init_boot.img`, `vendor_boot.img` | yes | yes |
+
+## How it works
+
+Bundled command line tools do the heavy work:
+
+- `imgkit` (from MIO-KITCHEN) unpacks and repacks ext4, erofs and f2fs images, including fs_config and file_contexts.
+- `magiskboot` unpacks and repacks boot images.
+- `img2simg` converts a raw image back to sparse format when the source image was sparse.
+
+The app is in `src-tauri/` (Rust). The UI is plain HTML, CSS and JS in `ui/`.
+
+### `.perms` folder
+
+Each unpacked image folder has a `.perms` folder:
+
+```
+work/system/
+  .perms/
+    fs_config               # path uid gid mode [capabilities]
+    selinux_file_contexts   # path pattern selinux context
+    image.json              # type, sparse flag, mount point and source path
+  ...unpacked files...
+```
+
+Edit `fs_config` and `selinux_file_contexts` before you repack. The repack uses your edited files.
+
+Repacked images are written to `<work folder>/rebuilt/<name>.img`.
+
+## Build and run
+
+Needs Rust, Node.js 20+ and the Tauri system libraries (Linux).
+
+```sh
+npm install
+npm run dev      # run the app
+npm run build    # build installers, output in src-tauri/target/release/bundle/
+```
+
+On Linux you also need: `libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev`.
+
+## Binaries
+
+- `binaries/linux-x86_64/` (Linux x86_64)
+- `binaries/windows-x86_64/` (Windows x86_64)
+
+The tools come from [MIO-KITCHEN-SOURCE](https://github.com/ColdWindScholar/MIO-KITCHEN-SOURCE).
+
+## CI
+
+`.github/workflows/ci.yml` runs on GitHub Actions for pushes, pull requests and manual runs:
+
+- **Linux:** runs the Rust tests and builds a `.deb` package.
+- **Arch Linux:** builds an Arch package (`.pkg.tar.zst`) from `packaging/arch/PKGBUILD`.
+- **Windows:** builds the NSIS installer.
+
+Each job uploads the result as a workflow artifact.

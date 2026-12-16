@@ -1,0 +1,43 @@
+# Builds from the prebuilt binary in src-tauri/target/release.
+# Run "npm run build -- --no-bundle" in the repo root first.
+pkgname=blackhole-kitchen
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Android image kitchen to unpack and repack Android images"
+arch=('x86_64')
+url="https://github.com/Bocchi-The-Dev/Blackhole-Kitchen"
+license=('GPL-3.0-only')
+depends=('webkit2gtk-4.1' 'gtk3' 'libappindicator-gtk3' 'librsvg' 'hicolor-icon-theme')
+options=('!debug')
+source=()
+
+package() {
+  local root="$startdir/../.."
+  local res="$pkgdir/usr/lib/Blackhole Kitchen"
+
+  install -Dm755 "$root/src-tauri/target/release/blackhole-kitchen" \
+    "$pkgdir/usr/bin/blackhole-kitchen"
+
+  install -Dm644 "$root/src-tauri/icons/32x32.png" \
+    "$pkgdir/usr/share/icons/hicolor/32x32/apps/blackhole-kitchen.png"
+  install -Dm644 "$root/src-tauri/icons/128x128.png" \
+    "$pkgdir/usr/share/icons/hicolor/128x128/apps/blackhole-kitchen.png"
+  install -Dm644 "$root/src-tauri/icons/icon.png" \
+    "$pkgdir/usr/share/icons/hicolor/512x512/apps/blackhole-kitchen.png"
+
+  local tool
+  for tool in imgkit magiskboot img2simg; do
+    install -Dm755 "$root/binaries/linux-x86_64/$tool" \
+      "$res/_up_/binaries/linux-x86_64/$tool"
+  done
+
+  install -d "$pkgdir/usr/share/applications"
+  cat > "$pkgdir/usr/share/applications/blackhole-kitchen.desktop" <<EOF
+[Desktop Entry]
+Name=Blackhole Kitchen
+Exec=/usr/bin/blackhole-kitchen
+Icon=blackhole-kitchen
+Type=Application
+Categories=Development;Utility;
+EOF
+}
