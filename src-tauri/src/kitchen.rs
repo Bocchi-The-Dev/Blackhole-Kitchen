@@ -441,6 +441,21 @@ fn write_info(project_dir: &Path, info: &ImageInfo) -> Result<(), String> {
     fs::write(&path, text).map_err(|e| format!("Cannot write {}: {e}", path.display()))
 }
 
+/// Delete a project folder. Only folders with a valid `.perms/image.json` are removed.
+pub fn delete_project(project_dir: &Path) -> Result<(), String> {
+    let project_dir = fs::canonicalize(project_dir)
+        .map_err(|e| format!("Cannot open project folder {}: {e}", project_dir.display()))?;
+    if !project_dir.is_dir() {
+        return Err(format!("Not a project folder: {}", project_dir.display()));
+    }
+    read_info(&project_dir)?;
+    if project_dir.parent().is_none() {
+        return Err("Refusing to delete a filesystem root".to_string());
+    }
+    fs::remove_dir_all(&project_dir)
+        .map_err(|e| format!("Cannot delete {}: {e}", project_dir.display()))
+}
+
 /// List project folders inside a work folder.
 pub fn list_projects(out_root: &Path) -> Vec<ProjectSummary> {
     let mut result = Vec::new();
@@ -779,6 +794,11 @@ mod tests {
         let projects = list_projects(&out_root);
         assert_eq!(projects.len(), 1);
         assert_eq!(projects[0].info.name, "system");
+
+        // Delete the project from inside the tool.
+        delete_project(Path::new(&unpacked.dir)).unwrap();
+        assert!(!Path::new(&unpacked.dir).exists());
+        assert!(list_projects(&out_root).is_empty());
 
         let _ = fs::remove_dir_all(&tmp);
     }

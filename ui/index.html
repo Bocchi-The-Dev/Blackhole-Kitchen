@@ -168,9 +168,12 @@
         <!-- Repack -->
         <section id="view-repack" class="view">
           <div class="card">
-            <div class="card-head">
-              <h2>Choose a project</h2>
-              <p class="muted">Pick an unpacked image to rebuild.</p>
+            <div class="card-head card-head-row">
+              <div>
+                <h2>Choose a project</h2>
+                <p class="muted">Pick an unpacked image to rebuild.</p>
+              </div>
+              <button id="btnDeleteProject" class="btn text small danger-text" type="button" disabled>Delete project</button>
             </div>
             <div class="field">
               <label for="repackProject">Project</label>
@@ -248,6 +251,18 @@
     </div>
 
     <div id="toast" class="snackbar" role="status" aria-live="polite"></div>
+
+    <div id="confirmModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
+      <div class="modal">
+        <h3 id="confirmTitle">Delete project?</h3>
+        <p id="confirmText" class="muted"></p>
+        <div class="modal-actions">
+          <button id="confirmCancel" class="btn text" type="button">Cancel</button>
+          <button id="confirmOk" class="btn danger" type="button">Delete</button>
+        </div>
+      </div>
+    </div>
+
     <script src="main.js"></script>
   </body>
 </html>

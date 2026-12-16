@@ -472,6 +472,13 @@ html[data-theme="light"] .hero-art {
   margin: 0;
 }
 
+.card-head-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
 .muted {
   color: var(--muted);
   font-size: 13px;
@@ -575,9 +582,15 @@ html[data-theme="light"] .hero-art {
   text-overflow: ellipsis;
 }
 
+.card-head-row .btn {
+  flex: none;
+}
+
 .project-actions {
   display: flex;
   justify-content: flex-end;
+  align-items: center;
+  gap: 4px;
   margin-top: auto;
 }
 
@@ -667,6 +680,19 @@ html[data-theme="light"] .hero-art {
 
 .btn.text:hover:not(:disabled) {
   background: var(--surface-2);
+}
+
+.btn.danger {
+  background: var(--error-container);
+  color: var(--error);
+}
+
+.btn.danger:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.btn.danger-text {
+  color: var(--error);
 }
 
 .btn.small {
@@ -1045,6 +1071,50 @@ code {
   padding: 1px 6px;
   font-family: var(--mono);
   font-size: 11.5px;
+}
+
+/* Confirm dialog */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--scrim);
+}
+
+.modal-backdrop.hidden {
+  display: none;
+}
+
+.modal {
+  width: min(440px, 100%);
+  padding: 26px;
+  border-radius: var(--radius-xl);
+  border: 1px solid var(--outline-soft);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+
+.modal h3 {
+  margin: 0 0 10px;
+  font-size: 19px;
+  font-weight: 800;
+  letter-spacing: -0.015em;
+}
+
+.modal p {
+  margin: 0 0 22px;
+  white-space: pre-line;
+  word-break: break-word;
+}
+
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
 }
 
 /* Snackbar */

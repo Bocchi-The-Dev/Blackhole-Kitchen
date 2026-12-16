@@ -1,7 +1,8 @@
 mod kitchen;
 
 use kitchen::{
-    list_projects, resolve_bin_dir, Kitchen, ProjectSummary, RepackOptions, UnpackResult,
+    delete_project as remove_project, list_projects, resolve_bin_dir, Kitchen, ProjectSummary,
+    RepackOptions, UnpackResult,
 };
 use std::path::PathBuf;
 use tauri::Manager;
@@ -81,6 +82,11 @@ fn scan_projects(out_dir: String) -> Vec<ProjectSummary> {
     list_projects(PathBuf::from(out_dir.trim()).as_path())
 }
 
+#[tauri::command]
+fn delete_project(project_dir: String) -> Result<(), String> {
+    remove_project(PathBuf::from(project_dir.trim()).as_path())
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -105,7 +111,8 @@ pub fn run() {
             pick_folder,
             unpack_image,
             repack_image,
-            scan_projects
+            scan_projects,
+            delete_project
         ])
         .run(tauri::generate_context!())
         .expect("error while running Blackhole Kitchen");

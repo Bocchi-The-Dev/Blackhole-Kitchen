@@ -42,6 +42,8 @@ const ICON_PARTITION =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M7 9h10M7 13h6"/></svg>';
 const ICON_BOOT =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v8m0 0-3-3m3 3 3-3"/><rect x="5" y="13" width="14" height="8" rx="2.5"/></svg>';
+const ICON_DELETE =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M6 7l1 13h10l1-13M10 11v5M14 11v5"/></svg>';
 
 const state = {
   defaults: null,
@@ -178,6 +180,7 @@ function renderProjects() {
           <span title="${escapeHtml(info.source)}">Source: ${escapeHtml(info.source || "-")}</span>
         </div>
         <div class="project-actions">
+          <button class="btn text small danger-text" type="button" data-delete="${escapeHtml(p.dir)}" title="Delete this project">${ICON_DELETE}Delete</button>
           <button class="btn tonal small" type="button" data-repack="${escapeHtml(p.dir)}">Repack</button>
         </div>
       </article>`;
@@ -187,6 +190,57 @@ function renderProjects() {
   projectGrid.querySelectorAll("[data-repack]").forEach((btn) => {
     btn.addEventListener("click", () => goRepack(btn.dataset.repack));
   });
+  projectGrid.querySelectorAll("[data-delete]").forEach((btn) => {
+    btn.addEventListener("click", () => deleteProject(btn.dataset.delete));
+  });
+}
+
+/* ---------- Delete project ---------- */
+
+let confirmResolve = null;
+
+function openConfirm(title, text, okLabel) {
+  return new Promise((resolve) => {
+    confirmResolve = resolve;
+    $("confirmTitle").textContent = title;
+    $("confirmText").textContent = text;
+    $("confirmOk").textContent = okLabel;
+    $("confirmModal").classList.remove("hidden");
+    $("confirmCancel").focus();
+  });
+}
+
+function closeConfirm(result) {
+  $("confirmModal").classList.add("hidden");
+  if (confirmResolve) {
+    const resolve = confirmResolve;
+    confirmResolve = null;
+    resolve(result);
+  }
+}
+
+async function deleteProject(dir) {
+  const project = state.projects.find((p) => p.dir === dir);
+  if (!project || state.busy) return;
+  const ok = await openConfirm(
+    "Delete project?",
+    `This deletes the project folder and all its files:\n${project.dir}`,
+    "Delete project"
+  );
+  if (!ok) return;
+  setBusy(true);
+  try {
+    await invoke("delete_project", { projectDir: project.dir });
+    if (state.repackDir === project.dir) state.repackDir = "";
+    appendLog(`Deleted project ${project.info.name} (${project.dir})`, "log-ok");
+    await scanProjects();
+    toast(`Deleted ${project.info.name}`);
+  } catch (err) {
+    appendLog(String(err), "log-err");
+    toast("Delete failed. See the activity log.", true);
+  } finally {
+    setBusy(false);
+  }
 }
 
 async function scanProjects() {
@@ -333,8 +387,9 @@ function refreshRepackOptions() {
 
 function updateRepackButton() {
   const btn = $("btnRepack");
-  if (!btn) return;
-  btn.disabled = state.busy || !currentProject();
+  if (btn) btn.disabled = state.busy || !currentProject();
+  const del = $("btnDeleteProject");
+  if (del) del.disabled = state.busy || !currentProject();
 }
 
 async function repack() {
@@ -465,6 +520,21 @@ $("btnPickFolder").addEventListener("click", pickFolder);
 $("btnRepack").addEventListener("click", repack);
 $("btnClearLog").addEventListener("click", () => (logBox.textContent = ""));
 $("themeToggle").addEventListener("click", toggleTheme);
+
+$("confirmCancel").addEventListener("click", () => closeConfirm(false));
+$("confirmOk").addEventListener("click", () => closeConfirm(true));
+$("confirmModal").addEventListener("click", (e) => {
+  if (e.target === $("confirmModal")) closeConfirm(false);
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !$("confirmModal").classList.contains("hidden")) {
+    closeConfirm(false);
+  }
+});
+$("btnDeleteProject").addEventListener("click", () => {
+  const project = currentProject();
+  if (project) deleteProject(project.dir);
+});
 
 imageInput.addEventListener("keydown", (e) => {
   if (e.key === "Enter") unpack();

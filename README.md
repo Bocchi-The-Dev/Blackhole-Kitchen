@@ -22,7 +22,9 @@ The app is in `src-tauri/` (Rust). The UI is plain HTML, CSS and JS in `ui/`. It
 ### Features
 
 - Pick the image file and work folder with native file dialogs.
+- Each unpacked image becomes its own project folder in the work folder (`<work folder>/<image name>/`).
 - Home page with an overview of all projects in the work folder.
+- Delete a project and all its files from the Home page or the Repack page (with a confirmation step).
 - Repack a filesystem project as EXT4, EROFS or F2FS (or keep the original type).
 - Choose raw or sparse output for filesystem images.
 - For EROFS, choose the compression algorithm (LZ4, LZ4 HC, Zstd, LZMA, Deflate) and level.
