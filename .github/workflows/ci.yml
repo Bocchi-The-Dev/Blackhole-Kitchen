@@ -57,6 +57,11 @@ jobs:
 
       - name: Build Arch package
         run: |
+          for i in 1 2 3 4 5; do
+            docker pull archlinux:latest && break
+            echo "Docker pull failed, retry $i"
+            sleep $((i * 20))
+          done
           docker run --rm -v "$PWD":/src -w /src archlinux:latest bash -euxo pipefail -c '
             pacman -Syu --noconfirm --needed base-devel git rust nodejs npm \
               webkit2gtk-4.1 gtk3 libappindicator librsvg openssl curl wget \
