@@ -7,7 +7,7 @@ pkgdesc="Android image kitchen to unpack and repack Android images"
 arch=('x86_64')
 url="https://github.com/Bocchi-The-Dev/Blackhole-Kitchen"
 license=('GPL-3.0-only')
-depends=('webkit2gtk-4.1' 'gtk3' 'libappindicator-gtk3' 'librsvg' 'hicolor-icon-theme')
+depends=('webkit2gtk-4.1' 'gtk3' 'libappindicator' 'librsvg' 'hicolor-icon-theme')
 options=('!debug')
 source=()
 
