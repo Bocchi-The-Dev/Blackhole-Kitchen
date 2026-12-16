@@ -70,8 +70,9 @@ jobs:
             cp packaging/arch/*.pkg.tar.zst pages/arch/x86_64/
             cd pages/arch/x86_64
             repo-add -R blackhole-kitchen.db.tar.gz *.pkg.tar.zst
-            cp -f blackhole-kitchen.db.tar.gz blackhole-kitchen.db
-            cp -f blackhole-kitchen.files.tar.gz blackhole-kitchen.files
+            rm -f blackhole-kitchen.db blackhole-kitchen.files
+            cp blackhole-kitchen.db.tar.gz blackhole-kitchen.db
+            cp blackhole-kitchen.files.tar.gz blackhole-kitchen.files
           '
 
       - name: Upload Arch artifact
