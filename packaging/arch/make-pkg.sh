@@ -77,6 +77,7 @@ builddate=$(date +%s)
 } > "$stage/.PKGINFO"
 
 mkdir -p "$OUT_DIR"
+OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 ( cd "$stage" && tar -cf - .PKGINFO usr | zstd -q -T0 -15 -o "$OUT_DIR/$pkgfile" -f )
 
 # Sidecar metadata for make-repo.py: PKGINFO plus the file list.
