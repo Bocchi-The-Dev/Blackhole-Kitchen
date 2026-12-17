@@ -130,6 +130,16 @@
 
         <!-- Projects -->
         <section id="view-projects" class="view">
+          <div id="projectsProgress" class="card progress-card hidden" data-progress>
+            <div class="progress-head">
+              <span class="progress-stage" data-progress-stage>Working…</span>
+              <span class="progress-pct" data-progress-pct></span>
+            </div>
+            <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100">
+              <div class="progress-bar" data-progress-bar></div>
+            </div>
+            <div class="progress-meta" data-progress-meta></div>
+          </div>
           <div class="section-head">
             <div>
               <h3>All projects</h3>
@@ -178,6 +188,17 @@
                   Browse
                 </button>
               </div>
+            </div>
+
+            <div class="progress-panel hidden" data-progress>
+              <div class="progress-head">
+                <span class="progress-stage" data-progress-stage>Working…</span>
+                <span class="progress-pct" data-progress-pct></span>
+              </div>
+              <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100">
+                <div class="progress-bar" data-progress-bar></div>
+              </div>
+              <div class="progress-meta" data-progress-meta></div>
             </div>
 
             <div class="actions">
@@ -253,6 +274,17 @@
             <div class="output-row">
               <span class="output-label">Output</span>
               <code id="repackOutput">-</code>
+            </div>
+
+            <div class="progress-panel hidden" data-progress>
+              <div class="progress-head">
+                <span class="progress-stage" data-progress-stage>Working…</span>
+                <span class="progress-pct" data-progress-pct></span>
+              </div>
+              <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100">
+                <div class="progress-bar" data-progress-bar></div>
+              </div>
+              <div class="progress-meta" data-progress-meta></div>
             </div>
 
             <div class="actions">

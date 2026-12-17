@@ -67,6 +67,13 @@ const state = {
   level: 0,
   busy: false,
   search: "",
+  progress: null,
+};
+
+const STAGE_LABELS = {
+  unpack: "Extracting image",
+  pack: "Repacking image",
+  sparse: "Converting to sparse image",
 };
 
 function escapeHtml(text) {
@@ -124,6 +131,61 @@ function setBusy(busy) {
   state.busy = busy;
   document.querySelectorAll("button").forEach((b) => (b.disabled = busy));
   updateRepackButton();
+}
+
+/* ---------- Progress ---------- */
+
+function renderProgress() {
+  const p = state.progress;
+  document.querySelectorAll("[data-progress]").forEach((panel) => {
+    panel.classList.toggle("hidden", !p);
+    if (!p) return;
+    const percent =
+      typeof p.percent === "number" && Number.isFinite(p.percent)
+        ? Math.max(0, Math.min(100, p.percent))
+        : null;
+    const indeterminate = percent === null;
+    panel.classList.toggle("indeterminate", indeterminate);
+    panel.querySelector("[data-progress-stage]").textContent =
+      STAGE_LABELS[p.stage] || "Working…";
+    panel.querySelector("[data-progress-pct]").textContent =
+      percent === null ? "" : `${percent.toFixed(1)}%`;
+    panel.querySelector("[data-progress-bar]").style.width = indeterminate
+      ? "40%"
+      : `${percent}%`;
+    const track = panel.querySelector(".progress-track");
+    if (indeterminate) {
+      track.removeAttribute("aria-valuenow");
+    } else {
+      track.setAttribute("aria-valuenow", String(Math.round(percent)));
+    }
+    const parts = [];
+    if (p.label) parts.push(p.label);
+    if (
+      typeof p.done === "number" &&
+      typeof p.total === "number" &&
+      p.total > 0
+    ) {
+      parts.push(`${p.done} / ${p.total} files`);
+    }
+    panel.querySelector("[data-progress-meta]").textContent = parts.join(" · ");
+  });
+}
+
+function startProgress(stage, label) {
+  state.progress = { stage, label, percent: null, done: null, total: null };
+  renderProgress();
+}
+
+function onProgress(update) {
+  if (!update || typeof update !== "object") return;
+  state.progress = { ...(state.progress || {}), ...update };
+  renderProgress();
+}
+
+function clearProgress() {
+  state.progress = null;
+  renderProgress();
 }
 
 function workDir() {
@@ -436,6 +498,7 @@ async function addImage(projectDir) {
   if (!image) return;
   const project = findProject(projectDir);
   setBusy(true);
+  startProgress("unpack", "Preparing to unpack image…");
   appendLog(`Adding ${image} to project "${project ? project.name : projectDir}" ...`);
   try {
     const result = await invoke("add_image", { projectDir, image });
@@ -448,6 +511,7 @@ async function addImage(projectDir) {
     toast("Could not add the image. See the activity log.", true);
   } finally {
     setBusy(false);
+    clearProgress();
   }
 }
 
@@ -754,6 +818,7 @@ async function repack() {
             : undefined,
       };
   setBusy(true);
+  startProgress("pack", "Preparing to repack image…");
   appendLog(`Repacking ${cur.project.name} / ${cur.image.info.name} -> ${output} ...`);
   try {
     const log = await invoke("repack_image", {
@@ -776,6 +841,7 @@ async function repack() {
     toast("Repack failed. See the activity log.", true);
   } finally {
     setBusy(false);
+    clearProgress();
   }
 }
 
@@ -793,6 +859,7 @@ async function unpack() {
     return;
   }
   setBusy(true);
+  startProgress("unpack", "Preparing to unpack image…");
   appendLog(`Unpacking ${image} ...`);
   try {
     const result = await invoke("unpack_image", { image, outDir });
@@ -811,6 +878,7 @@ async function unpack() {
     toast("Unpack failed. See the activity log.", true);
   } finally {
     setBusy(false);
+    clearProgress();
   }
 }
 
@@ -922,6 +990,9 @@ async function init() {
     return;
   }
   try {
+    if (tauri && tauri.event && typeof tauri.event.listen === "function") {
+      tauri.event.listen("kitchen-progress", (event) => onProgress(event.payload));
+    }
     state.defaults = await invoke("get_defaults");
     if (!outInput.value) outInput.value = state.defaults.default_out;
     imageInput.placeholder = `${state.defaults.default_image_dir}/system.img`;

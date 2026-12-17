@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SPARSE_MAGIC: [u8; 4] = [0x3a, 0xff, 0x26, 0xed];
@@ -72,6 +73,132 @@ pub struct RepackOptions {
     pub erofs_level: Option<u32>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct Progress {
+    /// "unpack", "pack" or "sparse".
+    pub stage: String,
+    /// What the tool is doing, for example "system.img extracting".
+    pub label: String,
+    /// Percent from 0 to 100. None means the tool gives no percent.
+    pub percent: Option<f64>,
+    pub done: Option<u64>,
+    pub total: Option<u64>,
+}
+
+pub type ProgressFn<'a> = &'a (dyn Fn(Progress) + Send + Sync);
+
+fn emit_progress(
+    progress: Option<ProgressFn<'_>>,
+    stage: &str,
+    label: impl Into<String>,
+    percent: Option<f64>,
+    done: Option<u64>,
+    total: Option<u64>,
+) {
+    if let Some(cb) = progress {
+        cb(Progress {
+            stage: stage.to_string(),
+            label: label.into(),
+            percent,
+            done,
+            total,
+        });
+    }
+}
+
+/// Parse one imgkit progress line, for example
+/// `system.img extracting... 12.5% [1000/8034]`.
+pub fn parse_progress_line(line: &str) -> Option<Progress> {
+    let line = line.trim();
+    let marker = "...";
+    let pos = line.find(marker)?;
+    let label = line[..pos].trim();
+    if label.is_empty() {
+        return None;
+    }
+    let rest = line[pos + marker.len()..].trim();
+    let pct_end = rest.find('%')?;
+    let percent: f64 = rest[..pct_end].trim().parse().ok()?;
+    if !percent.is_finite() {
+        return None;
+    }
+    let percent = percent.clamp(0.0, 100.0);
+    let mut done = None;
+    let mut total = None;
+    if let Some(open) = rest.find('[') {
+        if let Some(close) = rest[open + 1..].find(']') {
+            let inner = &rest[open + 1..open + 1 + close];
+            let parts: Vec<&str> = inner.split('/').collect();
+            if parts.len() == 2 {
+                done = parts[0].trim().parse().ok();
+                total = parts[1].trim().parse().ok();
+            }
+        }
+    }
+    let lower = label.to_ascii_lowercase();
+    let stage = if lower.contains("extract") {
+        "unpack"
+    } else if lower.contains("pack") {
+        "pack"
+    } else {
+        "work"
+    };
+    Some(Progress {
+        stage: stage.to_string(),
+        label: label.to_string(),
+        percent: Some(percent),
+        done,
+        total,
+    })
+}
+
+/// Read a child pipe to the end on a thread. Send each line on `lines` and
+/// return the full raw text for the log.
+fn spawn_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    lines: std::sync::mpsc::Sender<String>,
+) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut raw: Vec<u8> = Vec::new();
+        let mut line: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 8192];
+        let Some(mut pipe) = pipe else {
+            return String::new();
+        };
+        loop {
+            match pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    raw.extend_from_slice(&buf[..n]);
+                    for &b in &buf[..n] {
+                        if b == b'\r' || b == b'\n' {
+                            if !line.is_empty() {
+                                let text = String::from_utf8_lossy(&line);
+                                let trimmed = text.trim();
+                                if !trimmed.is_empty() {
+                                    let _ = lines.send(trimmed.to_string());
+                                }
+                                line.clear();
+                            }
+                        } else {
+                            line.push(b);
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if !line.is_empty() {
+            let text = String::from_utf8_lossy(&line);
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                let _ = lines.send(trimmed.to_string());
+            }
+        }
+        String::from_utf8_lossy(&raw).into_owned()
+    })
+}
+
 #[derive(Clone)]
 pub struct Kitchen {
     bin_dir: PathBuf,
@@ -102,6 +229,18 @@ impl Kitchen {
 
     /// Run a bundled tool and capture its output. Returns (success, log).
     fn run(&self, bin: &str, args: &[String], cwd: &Path) -> Result<(bool, String), String> {
+        self.run_with_progress(bin, args, cwd, None)
+    }
+
+    /// Run a bundled tool, read its output to the end and report progress
+    /// lines while it runs. Returns (success, log).
+    fn run_with_progress(
+        &self,
+        bin: &str,
+        args: &[String],
+        cwd: &Path,
+        progress: Option<ProgressFn<'_>>,
+    ) -> Result<(bool, String), String> {
         let program = self.bin(bin);
         if !program.is_file() {
             return Err(format!(
@@ -112,16 +251,34 @@ impl Kitchen {
         }
         let mut cmd = Command::new(&program);
         cmd.args(args).current_dir(cwd);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
-        let output = cmd
-            .output()
+        let mut child = cmd
+            .spawn()
             .map_err(|e| format!("Cannot run {}: {e}", program.display()))?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let stdout_handle = spawn_reader(child.stdout.take(), tx.clone());
+        let stderr_handle = spawn_reader(child.stderr.take(), tx);
+        for line in rx {
+            if let Some(update) = parse_progress_line(&line) {
+                if let Some(cb) = progress {
+                    cb(update);
+                }
+            }
+        }
+        let stdout = stdout_handle.join().unwrap_or_default();
+        let stderr = stderr_handle.join().unwrap_or_default();
+        let status = child
+            .wait()
+            .map_err(|e| format!("Cannot wait for {}: {e}", program.display()))?;
+
         let shown_args: Vec<String> = args
             .iter()
             .map(|a| {
@@ -141,11 +298,21 @@ impl Kitchen {
             log.push_str(stderr.trim_end());
             log.push('\n');
         }
-        Ok((output.status.success(), log))
+        Ok((status.success(), log))
     }
 
     /// Unpack an image into a new project folder `<out_root>/<name>`.
     pub fn unpack(&self, image: &Path, out_root: &Path) -> Result<UnpackResult, String> {
+        self.unpack_with_progress(image, out_root, None)
+    }
+
+    /// Unpack an image and report progress while imgkit runs.
+    pub fn unpack_with_progress(
+        &self,
+        image: &Path,
+        out_root: &Path,
+        progress: Option<ProgressFn<'_>>,
+    ) -> Result<UnpackResult, String> {
         let image = fs::canonicalize(image)
             .map_err(|e| format!("Cannot open image {}: {e}", image.display()))?;
         if !image.is_file() {
@@ -171,7 +338,7 @@ impl Kitchen {
         fs::create_dir(&project_dir)
             .map_err(|e| format!("Cannot create {}: {e}", project_dir.display()))?;
 
-        let result = match self.unpack_into_dir(&image, &name, &project_dir) {
+        let result = match self.unpack_into_dir(&image, &name, &project_dir, progress) {
             Ok(result) => result,
             Err(err) => {
                 let _ = fs::remove_dir_all(&project_dir);
@@ -195,6 +362,7 @@ impl Kitchen {
         image: &Path,
         name: &str,
         project_dir: &Path,
+        progress: Option<ProgressFn<'_>>,
     ) -> Result<UnpackResult, String> {
         let final_dir = project_dir.join(name);
         if final_dir.exists() {
@@ -206,6 +374,7 @@ impl Kitchen {
         let info = if is_boot_image(&head) {
             fs::create_dir_all(final_dir.join(PERMS_DIR))
                 .map_err(|e| format!("Cannot create {}: {e}", final_dir.display()))?;
+            emit_progress(progress, "unpack", "magiskboot unpack", None, None, None);
             let args = vec![
                 "unpack".to_string(),
                 "-h".to_string(),
@@ -243,7 +412,15 @@ impl Kitchen {
                 "-l".to_string(),
                 "2".to_string(),
             ];
-            let (ok, out) = self.run("imgkit", &args, project_dir)?;
+            emit_progress(
+                progress,
+                "unpack",
+                format!("{name}.img extracting"),
+                None,
+                None,
+                None,
+            );
+            let (ok, out) = self.run_with_progress("imgkit", &args, project_dir, progress)?;
             log.push_str(&out);
             if !ok {
                 let _ = fs::remove_dir_all(&tmp);
@@ -317,6 +494,17 @@ impl Kitchen {
         output: &Path,
         options: &RepackOptions,
     ) -> Result<String, String> {
+        self.repack_with_progress(project_dir, output, options, None)
+    }
+
+    /// Repack a project folder and report progress stages while it runs.
+    pub fn repack_with_progress(
+        &self,
+        project_dir: &Path,
+        output: &Path,
+        options: &RepackOptions,
+        progress: Option<ProgressFn<'_>>,
+    ) -> Result<String, String> {
         let project_dir = fs::canonicalize(project_dir)
             .map_err(|e| format!("Cannot open project folder {}: {e}", project_dir.display()))?;
         let info = read_info(&project_dir)?;
@@ -342,6 +530,7 @@ impl Kitchen {
                     source.display()
                 ));
             }
+            emit_progress(progress, "pack", "magiskboot repack", None, None, None);
             let args = vec![
                 "repack".to_string(),
                 source.to_string_lossy().into_owned(),
@@ -456,13 +645,29 @@ impl Kitchen {
             other => return Err(format!("Unsupported filesystem type: {other}")),
         }
 
-        let (ok, mut log) = self.run("imgkit", &args, &project_dir)?;
+        emit_progress(
+            progress,
+            "pack",
+            format!("{fs_type} image packing"),
+            None,
+            None,
+            None,
+        );
+        let (ok, mut log) = self.run_with_progress("imgkit", &args, &project_dir, progress)?;
         if !ok || !pack_out.is_file() {
             let _ = fs::remove_file(&pack_out);
             return Err(format!("imgkit pack failed. See log.\n{log}"));
         }
 
         if sparse {
+            emit_progress(
+                progress,
+                "sparse",
+                "Converting to sparse image",
+                None,
+                None,
+                None,
+            );
             let args = vec![
                 pack_out.to_string_lossy().into_owned(),
                 output_abs.to_string_lossy().into_owned(),
@@ -522,6 +727,16 @@ impl Kitchen {
 
     /// Unpack an image into an existing project folder.
     pub fn add_image(&self, project_dir: &Path, image: &Path) -> Result<UnpackResult, String> {
+        self.add_image_with_progress(project_dir, image, None)
+    }
+
+    /// Unpack an image into an existing project and report progress.
+    pub fn add_image_with_progress(
+        &self,
+        project_dir: &Path,
+        image: &Path,
+        progress: Option<ProgressFn<'_>>,
+    ) -> Result<UnpackResult, String> {
         let project_dir = fs::canonicalize(project_dir)
             .map_err(|e| format!("Cannot open project folder {}: {e}", project_dir.display()))?;
         ensure_project(&project_dir)?;
@@ -539,7 +754,7 @@ impl Kitchen {
         if project_dir.join(&name).exists() {
             return Err(format!("Image \"{name}\" is already in this project."));
         }
-        self.unpack_into_dir(&image, &name, &project_dir)
+        self.unpack_into_dir(&image, &name, &project_dir, progress)
     }
 
     /// Remove one image folder from a project.
@@ -768,7 +983,6 @@ fn is_boot_image(head: &[u8]) -> bool {
 }
 
 fn read_head(path: &Path, len: usize) -> Result<Vec<u8>, String> {
-    use std::io::Read;
     let mut file = fs::File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
     let mut buf = vec![0u8; len];
     let mut read = 0;
@@ -1117,5 +1331,23 @@ mod tests {
     fn sparse_flag_is_detected() {
         assert!(is_sparse(&SPARSE_MAGIC));
         assert!(!is_sparse(b"ANDROID!"));
+    }
+
+    #[test]
+    fn parses_imgkit_progress_lines() {
+        let line = "\rsystem.img extracting... 12.5% [1000/8034]";
+        let p = parse_progress_line(line).unwrap();
+        assert_eq!(p.stage, "unpack");
+        assert_eq!(p.label, "system.img extracting");
+        assert_eq!(p.percent, Some(12.5));
+        assert_eq!(p.done, Some(1000));
+        assert_eq!(p.total, Some(8034));
+
+        let p = parse_progress_line("system.img packing... 50% [5/10]").unwrap();
+        assert_eq!(p.stage, "pack");
+        assert_eq!(p.percent, Some(50.0));
+
+        assert!(parse_progress_line("[INFO] detected filesystem type: ext4").is_none());
+        assert!(parse_progress_line("... 10%").is_none());
     }
 }

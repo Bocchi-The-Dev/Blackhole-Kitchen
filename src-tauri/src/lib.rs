@@ -1,9 +1,10 @@
 mod kitchen;
 
 use kitchen::{
-    delete_project as remove_project, list_projects, resolve_bin_dir, Kitchen, ProjectSummary,
-    RepackOptions, UnpackResult,
+    delete_project as remove_project, list_projects, resolve_bin_dir, Kitchen, Progress,
+    ProjectSummary, RepackOptions, UnpackResult,
 };
+use tauri::Emitter;
 
 async fn blocking<T, F>(f: F) -> Result<T, String>
 where
@@ -63,6 +64,7 @@ async fn pick_folder(app: tauri::AppHandle, title: Option<String>) -> Option<Str
 
 #[tauri::command]
 async fn unpack_image(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     image: String,
     out_dir: String,
@@ -70,11 +72,19 @@ async fn unpack_image(
     let kitchen = state.kitchen.clone();
     let image = PathBuf::from(image.trim());
     let out_dir = PathBuf::from(out_dir.trim());
-    blocking(move || kitchen.unpack(&image, &out_dir)).await
+    blocking(move || {
+        let emit = |p: Progress| {
+            let _ = app.emit("kitchen-progress", &p);
+        };
+        let cb: &(dyn Fn(Progress) + Send + Sync) = &emit;
+        kitchen.unpack_with_progress(&image, &out_dir, Some(cb))
+    })
+    .await
 }
 
 #[tauri::command]
 async fn repack_image(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     project_dir: String,
     output: String,
@@ -84,7 +94,14 @@ async fn repack_image(
     let project_dir = PathBuf::from(project_dir.trim());
     let output = PathBuf::from(output.trim());
     let options = options.unwrap_or_default();
-    blocking(move || kitchen.repack(&project_dir, &output, &options)).await
+    blocking(move || {
+        let emit = |p: Progress| {
+            let _ = app.emit("kitchen-progress", &p);
+        };
+        let cb: &(dyn Fn(Progress) + Send + Sync) = &emit;
+        kitchen.repack_with_progress(&project_dir, &output, &options, Some(cb))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -125,6 +142,7 @@ async fn rename_project(
 
 #[tauri::command]
 async fn add_image(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     project_dir: String,
     image: String,
@@ -132,7 +150,14 @@ async fn add_image(
     let kitchen = state.kitchen.clone();
     let project_dir = PathBuf::from(project_dir.trim());
     let image = PathBuf::from(image.trim());
-    blocking(move || kitchen.add_image(&project_dir, &image)).await
+    blocking(move || {
+        let emit = |p: Progress| {
+            let _ = app.emit("kitchen-progress", &p);
+        };
+        let cb: &(dyn Fn(Progress) + Send + Sync) = &emit;
+        kitchen.add_image_with_progress(&project_dir, &image, Some(cb))
+    })
+    .await
 }
 
 #[tauri::command]
