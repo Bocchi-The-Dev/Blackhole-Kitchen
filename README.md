@@ -1,5 +1,7 @@
 # Blackhole-Kitchen
 
+## NOTICE: THE WINDOWS VERSION MAY NOT WORK AS WELL AS THE LINUX VERSION, I DO NOT TEST ON WINDOWS!!
+
 Android image kitchen with a Tauri (Rust + web UI) interface.
 
 Supported images:
