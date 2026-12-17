@@ -401,6 +401,7 @@ impl Kitchen {
                 let _ = fs::remove_dir_all(&tmp);
             }
             fs::create_dir_all(&tmp).map_err(|e| format!("Cannot create tmp dir: {e}"))?;
+            enable_case_sensitive(&tmp);
 
             let args = vec![
                 "unpack".to_string(),
@@ -424,6 +425,9 @@ impl Kitchen {
             log.push_str(&out);
             if !ok {
                 let _ = fs::remove_dir_all(&tmp);
+                if out.contains("conflict by case only") {
+                    return Err("Unpack failed: the image has files that differ only by letter case (for example hp70092a and hp70092A). Windows needs per-folder case sensitivity for this. Enable the Windows Subsystem for Linux feature, restart the PC, then unpack again. See log.".to_string());
+                }
                 return Err("imgkit unpack failed. The image type may be unsupported. See log.".to_string());
             }
 
@@ -1136,6 +1140,25 @@ fn now_unix() -> u64 {
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
+
+/// Let a folder on Windows hold files that differ only by letter case.
+/// Does nothing on other systems.
+#[cfg(windows)]
+fn enable_case_sensitive(dir: &Path) {
+    use std::os::windows::process::CommandExt;
+    let _ = Command::new("fsutil")
+        .args(["file", "setCaseSensitiveInfo"])
+        .arg(dir)
+        .arg("enable")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .status();
+}
+
+#[cfg(not(windows))]
+fn enable_case_sensitive(_dir: &Path) {}
 
 /// Find the folder that holds the bundled tool binaries.
 pub fn resolve_bin_dir(resource_dir: Option<&Path>) -> PathBuf {
