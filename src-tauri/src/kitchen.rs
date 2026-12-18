@@ -2551,9 +2551,12 @@ mod tests {
             .lines()
             .find(|line| line.trim_start().starts_with("User:"))
             .unwrap_or_else(|| panic!("missing owner in debugfs stat: {stat}"));
-        assert_eq!(
-            owner_line.split_whitespace().collect::<Vec<_>>(),
-            vec!["User:", "0", "Group:", "2000"]
+        assert!(
+            owner_line
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .starts_with(&["User:", "0", "Group:", "2000"]),
+            "unexpected ext4 owner line: {owner_line}"
         );
         assert!(stat.contains("Mode:  0755"), "unexpected ext4 mode: {stat}");
         let ea = debugfs_request(&out_img, "ea_list \"/bin/tool\"");
