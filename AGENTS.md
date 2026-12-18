@@ -9,7 +9,7 @@ Blackhole-Kitchen is an Android image kitchen desktop app. It unpacks and repack
 Stack:
 - Backend: Rust with Tauri 2 (`src-tauri/`).
 - UI: plain HTML, CSS and JS in `ui/`. No framework, no bundler, no Python.
-- Tools: prebuilt `imgkit`, `magiskboot` and `img2simg` in `binaries/<platform>/`. Do not edit these binaries.
+- Tools: prebuilt `imgkit`, `magiskboot` and `img2simg` in `binaries/<platform>/`. Do not edit these binaries. Filesystem repack also needs system `mkfs.ext4`, `debugfs`, `mkfs.erofs`, `mkfs.f2fs` and `sload_f2fs`/`sload.f2fs` on `PATH`; the Windows build does not bundle them.
 
 ## Layout
 
@@ -45,7 +45,7 @@ Stack:
 ## Checks
 
 - Rust tests: `cargo test --manifest-path src-tauri/Cargo.toml --lib`. This runs real `imgkit` pack/unpack/repack tests and takes a few minutes.
-- Local `cargo check` is slow on the user's machine. The GitHub Actions Linux job is often faster and is the reliable check (~5-6 min).
+- Local `cargo check` is slow on the user's machine. The GitHub Actions `Rust tests (Arch Linux)` job is often faster and is the reliable check (~5-6 min).
 - Do not run broad test suites, browser tests or screenshots unless the user asks.
 - CI can be watched with:
   - `gh run list -R Bocchi-The-Dev/Blackhole-Kitchen -L 1 --json databaseId -q '.[0].databaseId'`
@@ -60,7 +60,7 @@ The repo is public. CI publishes an unsigned pacman repository on GitHub Pages.
 3. Commit and push to `main`.
 4. Wait for CI run `Rust tests (Arch Linux)`, `Build (Linux)`, `Publish Arch repository (GitHub Pages)` and `Build (Windows)` to pass.
 5. Package URL: `https://bocchi-the-dev.github.io/Blackhole-Kitchen/arch/x86_64/blackhole-kitchen-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst`.
-6. Install on Arch with `sudo pacman -U <file>` (or `sudo pacman -Sy blackhole-kitchen` after the user added the repo and `SigLevel = Optional TrustAll`).
+6. Install on Arch with `sudo pacman -U <file>` (or `sudo pacman -Syu blackhole-kitchen` after the user added the repo and `SigLevel = Optional TrustAll`).
 7. Relaunch the app. The installed binary is `/usr/bin/blackhole-kitchen`. Its tools are in `/usr/lib/Blackhole Kitchen/_up_/binaries/linux-x86_64/`.
 
 Do not put local passwords, paths or secrets in this file or in commits.
@@ -74,4 +74,4 @@ Do not put local passwords, paths or secrets in this file or in commits.
 
 ## Current todo
 
-See `todo.md`. The next planned feature is a progress bar for extracting and repacking. Parse the percent and `[done/total]` counts from `imgkit` output, send progress to the UI (Tauri event or polling command), and show it on the Projects page and the unpack/repack dialogs.
+See `todo.md`.

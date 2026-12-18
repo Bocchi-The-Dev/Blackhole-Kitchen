@@ -822,6 +822,38 @@ html[data-theme="light"] .hero-art {
   color: var(--error);
 }
 
+button:focus-visible,
+.chip:focus-visible,
+.nav-item:focus-visible,
+input[type="range"]:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.btn:disabled,
+.chip:disabled,
+.nav-item:disabled,
+input:disabled,
+select:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.nav-item:disabled:hover {
+  background: transparent;
+  color: var(--text-2);
+}
+
+.nav-item.active:disabled:hover {
+  background: var(--primary-container);
+  color: var(--on-primary-container);
+}
+
+.field > .small-note {
+  display: block;
+  margin-top: 8px;
+}
+
 .btn.small {
   min-height: 34px;
   padding: 0 15px;
@@ -1210,6 +1242,7 @@ input[type="range"]::-webkit-slider-thumb {
   transition: width 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
+.progress-card.indeterminate .progress-bar,
 .progress-panel.indeterminate .progress-bar {
   transition: none;
   animation: progress-indeterminate 1.3s ease-in-out infinite;

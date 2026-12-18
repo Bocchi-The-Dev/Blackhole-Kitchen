@@ -88,7 +88,8 @@ function escapeHtml(text) {
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
 }
 
 function formatBytes(bytes) {
@@ -136,7 +137,17 @@ function appendLog(text, cls) {
 
 function setBusy(busy) {
   state.busy = busy;
-  document.querySelectorAll("button").forEach((b) => (b.disabled = busy));
+  document.querySelectorAll("button, input, select").forEach((el) => {
+    if (busy) {
+      if (!el.disabled) {
+        el.dataset.busyDisabled = "1";
+        el.disabled = true;
+      }
+    } else if (el.dataset.busyDisabled === "1") {
+      delete el.dataset.busyDisabled;
+      el.disabled = false;
+    }
+  });
   updateRepackButton();
 }
 
@@ -161,6 +172,7 @@ function renderProgress() {
       ? "40%"
       : `${percent}%`;
     const track = panel.querySelector(".progress-track");
+    track.setAttribute("aria-label", STAGE_LABELS[p.stage] || "Progress");
     if (indeterminate) {
       track.removeAttribute("aria-valuenow");
     } else {
@@ -185,8 +197,8 @@ function startProgress(stage, label) {
 }
 
 function onProgress(update) {
-  if (!update || typeof update !== "object") return;
-  state.progress = { ...(state.progress || {}), ...update };
+  if (!state.progress || !update || typeof update !== "object") return;
+  state.progress = { ...state.progress, ...update };
   renderProgress();
 }
 
@@ -224,7 +236,10 @@ function currentImage() {
 function setView(view) {
   state.view = view;
   document.querySelectorAll(".nav-item[data-view]").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.view === view);
+    const active = btn.dataset.view === view;
+    btn.classList.toggle("active", active);
+    if (active) btn.setAttribute("aria-current", "page");
+    else btn.removeAttribute("aria-current");
   });
   document.querySelectorAll(".view").forEach((section) => {
     section.classList.toggle("active", section.id === `view-${view}`);
@@ -239,13 +254,19 @@ function setView(view) {
     renderProjects();
   }
   if (view === "repack") {
+    const previous = state.repackImage;
     fillProjectSelect();
+    if (state.repackImage !== previous) loadProjectDefaults();
     refreshRepackOptions();
   }
 }
 
 function goRepack(imageDir) {
-  state.repackImage = imageDir;
+  if (state.busy) return;
+  if (state.repackImage !== imageDir) {
+    state.repackImage = imageDir;
+    loadProjectDefaults();
+  }
   setView("repack");
 }
 
@@ -460,7 +481,9 @@ async function scanProjects() {
     renderHome();
     if (state.view === "projects") renderProjects();
     if (state.view === "repack") {
+      const previous = state.repackImage;
       fillProjectSelect();
+      if (state.repackImage !== previous) loadProjectDefaults();
       refreshRepackOptions();
     }
   } catch (err) {
@@ -470,14 +493,19 @@ async function scanProjects() {
 
 async function createProject() {
   if (state.busy) return;
-  const name = await openPrompt(
+  const input = await openPrompt(
     "New project",
     "Give the project a name. You can add images to it after it is created.",
     "My ROM",
     "",
     "Create project"
   );
-  if (name === null) return;
+  if (input === null) return;
+  const name = input.trim();
+  if (!name) {
+    toast("Project name cannot be empty.", true);
+    return;
+  }
   setBusy(true);
   try {
     const project = await invoke("create_project", { outDir: workDir(), name });
@@ -551,19 +579,24 @@ async function renameProject(projectDir) {
   if (state.busy) return;
   const project = findProject(projectDir);
   if (!project) return;
-  const name = await openPrompt(
+  const input = await openPrompt(
     "Rename project",
     "Enter a new name for the project folder and title.",
     "Project name",
     project.name,
     "Rename"
   );
-  if (name === null) return;
-  if (name.trim() === project.name) return;
+  if (input === null) return;
+  const name = input.trim();
+  if (!name) {
+    toast("Project name cannot be empty.", true);
+    return;
+  }
+  if (name === project.name) return;
   setBusy(true);
   try {
     await invoke("rename_project", { projectDir, newName: name });
-    appendLog(`Renamed project "${project.name}" to "${name.trim()}"`, "log-ok");
+    appendLog(`Renamed project "${project.name}" to "${name}"`, "log-ok");
     await scanProjects();
     toast("Renamed project");
   } catch (err) {
@@ -588,7 +621,14 @@ async function deleteProject(projectDir) {
   setBusy(true);
   try {
     await invoke("delete_project", { projectDir: project.dir });
-    if (state.repackImage && state.repackImage.startsWith(project.dir)) state.repackImage = "";
+    if (
+      state.repackImage &&
+      (state.repackImage === project.dir ||
+        state.repackImage.startsWith(project.dir + "/") ||
+        state.repackImage.startsWith(project.dir + "\\"))
+    ) {
+      state.repackImage = "";
+    }
     appendLog(`Deleted project "${project.name}" (${project.dir})`, "log-ok");
     await scanProjects();
     toast(`Deleted project ${project.name}`);
@@ -601,6 +641,7 @@ async function deleteProject(projectDir) {
 }
 
 async function openFolder(path) {
+  if (state.busy) return;
   try {
     await invoke("open_folder", { path });
   } catch (err) {
@@ -612,11 +653,15 @@ async function openFolder(path) {
 
 let modalResolve = null;
 let modalMode = "confirm";
+let modalReturnFocus = null;
 
 function openModal({ title, text, okLabel, danger, input }) {
+  if (modalResolve) return Promise.resolve(input ? null : false);
   return new Promise((resolve) => {
     modalResolve = resolve;
     modalMode = input ? "prompt" : "confirm";
+    modalReturnFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     $("confirmTitle").textContent = title;
     const textEl = $("confirmText");
     textEl.textContent = text || "";
@@ -627,9 +672,12 @@ function openModal({ title, text, okLabel, danger, input }) {
     okBtn.classList.toggle("filled", !danger);
     const inp = $("confirmInput");
     inp.classList.toggle("hidden", !input);
+    inp.setAttribute("aria-label", title || "Value");
     if (input) {
       inp.placeholder = input.placeholder || "";
       inp.value = input.value || "";
+    } else {
+      inp.value = "";
     }
     $("confirmModal").classList.remove("hidden");
     if (input) {
@@ -657,6 +705,11 @@ function closeModal(accepted) {
   const resolve = modalResolve;
   modalResolve = null;
   $("confirmModal").classList.add("hidden");
+  const returnFocus = modalReturnFocus;
+  modalReturnFocus = null;
+  if (returnFocus && document.contains(returnFocus) && !returnFocus.disabled) {
+    returnFocus.focus();
+  }
   if (!resolve) return;
   if (mode === "prompt") resolve(accepted ? value : null);
   else resolve(!!accepted);
@@ -724,7 +777,7 @@ function renderFsChips() {
       cur && cur.image.info.kind !== "boot" && fs.id === cur.image.info.fs_type
         ? " <small>(original)</small>"
         : "";
-    return `<button type="button" class="chip ${selected ? "selected" : ""}" data-fs="${fs.id}">${fs.label}${suffix}</button>`;
+    return `<button type="button" class="chip ${selected ? "selected" : ""}" data-fs="${fs.id}" aria-pressed="${selected}">${fs.label}${suffix}</button>`;
   }).join("");
   wrap.querySelectorAll("[data-fs]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -740,7 +793,7 @@ function renderCompressChips() {
   wrap.innerHTML = Object.entries(COMPRESSIONS)
     .map(
       ([id, info]) =>
-        `<button type="button" class="chip ${id === state.compress ? "selected" : ""}" data-compress="${id}">${info.label}</button>`
+        `<button type="button" class="chip ${id === state.compress ? "selected" : ""}" data-compress="${id}" aria-pressed="${id === state.compress}">${info.label}</button>`
     )
     .join("");
   wrap.querySelectorAll("[data-compress]").forEach((btn) => {
@@ -761,7 +814,7 @@ function renderF2fsAlgChips() {
   wrap.innerHTML = Object.entries(F2FS_ALGORITHMS)
     .map(
       ([id, info]) =>
-        `<button type="button" class="chip ${id === state.f2fsCompressAlg ? "selected" : ""}" data-f2fs-alg="${id}">${info.label}</button>`
+        `<button type="button" class="chip ${id === state.f2fsCompressAlg ? "selected" : ""}" data-f2fs-alg="${id}" aria-pressed="${id === state.f2fsCompressAlg}">${info.label}</button>`
     )
     .join("");
   wrap.querySelectorAll("[data-f2fs-alg]").forEach((btn) => {
@@ -830,6 +883,7 @@ function updateRepackButton() {
 }
 
 async function repack() {
+  if (state.busy) return;
   const cur = currentImage();
   if (!cur) {
     toast("Choose an image first.", true);
@@ -886,6 +940,7 @@ async function repack() {
 /* ---------- Unpack ---------- */
 
 async function unpack() {
+  if (state.busy) return;
   const image = imageInput.value.trim();
   const outDir = outInput.value.trim();
   if (!image) {
@@ -909,6 +964,7 @@ async function unpack() {
     imageInput.value = "";
     state.repackImage = result.dir;
     await scanProjects();
+    loadProjectDefaults();
     toast(`Unpacked ${result.info.name}`);
     setView("repack");
   } catch (err) {
@@ -921,7 +977,7 @@ async function unpack() {
 }
 
 async function pickImage() {
-  if (!invoke) return;
+  if (!invoke || state.busy) return;
   try {
     const path = await invoke("pick_image", { title: "Choose an image to unpack" });
     if (path) imageInput.value = path;
@@ -931,7 +987,7 @@ async function pickImage() {
 }
 
 async function pickFolder() {
-  if (!invoke) return;
+  if (!invoke || state.busy) return;
   try {
     const path = await invoke("pick_folder", { title: "Choose the work folder" });
     if (path) {
@@ -946,15 +1002,28 @@ async function pickFolder() {
 /* ---------- Theme ---------- */
 
 function applyTheme() {
-  const saved = localStorage.getItem("bhk-theme");
+  let saved = null;
+  try {
+    saved = localStorage.getItem("bhk-theme");
+  } catch (_err) {
+    saved = null;
+  }
   const theme = saved === "light" ? "light" : "dark";
   document.documentElement.dataset.theme = theme;
   $("themeLabel").textContent = theme === "dark" ? "Light theme" : "Dark theme";
+  const label = theme === "dark" ? "Switch to light theme" : "Switch to dark theme";
+  const toggle = $("themeToggle");
+  toggle.title = label;
+  toggle.setAttribute("aria-label", label);
 }
 
 function toggleTheme() {
   const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
-  localStorage.setItem("bhk-theme", next);
+  try {
+    localStorage.setItem("bhk-theme", next);
+  } catch (_err) {
+    // Theme still switches for this session.
+  }
   applyTheme();
 }
 
@@ -985,6 +1054,22 @@ $("confirmInput").addEventListener("keydown", (e) => {
   if (e.key === "Enter") {
     e.preventDefault();
     closeModal(true);
+  }
+});
+$("confirmModal").addEventListener("keydown", (e) => {
+  if (e.key !== "Tab") return;
+  const focusable = Array.from(
+    $("confirmModal").querySelectorAll("button, input")
+  ).filter((el) => !el.disabled && !el.classList.contains("hidden"));
+  if (!focusable.length) return;
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  if (e.shiftKey && document.activeElement === first) {
+    e.preventDefault();
+    last.focus();
+  } else if (!e.shiftKey && document.activeElement === last) {
+    e.preventDefault();
+    first.focus();
   }
 });
 document.addEventListener("keydown", (e) => {
@@ -1034,11 +1119,16 @@ async function init() {
   }
   try {
     if (tauri && tauri.event && typeof tauri.event.listen === "function") {
-      tauri.event.listen("kitchen-progress", (event) => onProgress(event.payload));
+      const listener = tauri.event.listen("kitchen-progress", (event) =>
+        onProgress(event.payload)
+      );
+      if (listener && typeof listener.catch === "function") {
+        listener.catch((err) => appendLog(`Progress listener failed: ${err}`, "log-err"));
+      }
     }
     state.defaults = await invoke("get_defaults");
     if (!outInput.value) outInput.value = state.defaults.default_out;
-    imageInput.placeholder = `${state.defaults.default_image_dir}/system.img`;
+    imageInput.placeholder = joinPath(state.defaults.default_image_dir, "system.img");
     $("binInfo").textContent = `Tools: ${state.defaults.bin_dir}`;
     appendLog(`Tool folder: ${state.defaults.bin_dir}`);
     await scanProjects();

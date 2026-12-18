@@ -43,23 +43,33 @@ fn get_defaults(state: tauri::State<AppState>) -> Defaults {
 
 #[tauri::command]
 async fn pick_image(app: tauri::AppHandle, title: Option<String>) -> Option<String> {
-    app.dialog()
-        .file()
-        .add_filter("Android images", &["img", "bin"])
-        .set_title(title.unwrap_or_else(|| "Choose an image".to_string()))
-        .blocking_pick_file()
-        .and_then(|path| path.into_path().ok())
-        .map(|path| path.to_string_lossy().into_owned())
+    blocking(move || {
+        Ok(app
+            .dialog()
+            .file()
+            .add_filter("Android images", &["img", "bin"])
+            .set_title(title.unwrap_or_else(|| "Choose an image".to_string()))
+            .blocking_pick_file()
+            .and_then(|path| path.into_path().ok())
+            .map(|path| path.to_string_lossy().into_owned()))
+    })
+    .await
+    .unwrap_or(None)
 }
 
 #[tauri::command]
 async fn pick_folder(app: tauri::AppHandle, title: Option<String>) -> Option<String> {
-    app.dialog()
-        .file()
-        .set_title(title.unwrap_or_else(|| "Choose a folder".to_string()))
-        .blocking_pick_folder()
-        .and_then(|path| path.into_path().ok())
-        .map(|path| path.to_string_lossy().into_owned())
+    blocking(move || {
+        Ok(app
+            .dialog()
+            .file()
+            .set_title(title.unwrap_or_else(|| "Choose a folder".to_string()))
+            .blocking_pick_folder()
+            .and_then(|path| path.into_path().ok())
+            .map(|path| path.to_string_lossy().into_owned()))
+    })
+    .await
+    .unwrap_or(None)
 }
 
 #[tauri::command]
@@ -173,21 +183,28 @@ async fn remove_image(
 }
 
 #[tauri::command]
-fn open_folder(path: String) -> Result<(), String> {
+async fn open_folder(path: String) -> Result<(), String> {
     let path = PathBuf::from(path.trim());
-    if !path.is_dir() {
-        return Err(format!("Not a folder: {}", path.display()));
-    }
-    #[cfg(target_os = "windows")]
-    let mut cmd = std::process::Command::new("explorer");
-    #[cfg(target_os = "macos")]
-    let mut cmd = std::process::Command::new("open");
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let mut cmd = std::process::Command::new("xdg-open");
-    cmd.arg(&path);
-    cmd.spawn()
-        .map_err(|e| format!("Cannot open folder: {e}"))?;
-    Ok(())
+    blocking(move || {
+        if !path.is_dir() {
+            return Err(format!("Not a folder: {}", path.display()));
+        }
+        #[cfg(target_os = "windows")]
+        let mut cmd = std::process::Command::new("explorer");
+        #[cfg(target_os = "macos")]
+        let mut cmd = std::process::Command::new("open");
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let mut cmd = std::process::Command::new("xdg-open");
+        cmd.arg(&path);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Cannot open folder: {e}"))?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
+    })
+    .await
 }
 
 pub fn run() {

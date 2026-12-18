@@ -5,7 +5,9 @@
 *.log
 .DS_Store
 
-# Arch package build output
+# Arch package and repository build output
 packaging/arch/pkg/
 packaging/arch/src/
 packaging/arch/*.pkg.tar.zst
+packaging/arch/.*.pkg.tar.zst.PKGINFO
+/pages/

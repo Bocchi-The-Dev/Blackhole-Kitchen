@@ -333,23 +333,75 @@ fn regex_prefix_len(pattern: &str) -> usize {
     count
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntryKind {
+    Dir,
+    File,
+    Symlink,
+    Other,
+}
+
+fn entry_kind(entry: &ProjectEntry) -> EntryKind {
+    if entry.is_dir {
+        EntryKind::Dir
+    } else if entry.is_symlink {
+        EntryKind::Symlink
+    } else if entry.file_type_mode == S_IFREG {
+        EntryKind::File
+    } else {
+        EntryKind::Other
+    }
+}
+
+fn context_filter_matches(filter: Option<&str>, kind: Option<EntryKind>) -> bool {
+    let Some(kind) = kind else {
+        return true;
+    };
+    match filter {
+        None => true,
+        Some("--") | Some("-f") => kind == EntryKind::File,
+        Some("-d") => kind == EntryKind::Dir,
+        Some("-l") => kind == EntryKind::Symlink,
+        Some("-p") | Some("-s") | Some("-b") | Some("-c") => kind == EntryKind::Other,
+        Some(_) => true,
+    }
+}
+
+fn context_filter(parts: &[&str]) -> Option<String> {
+    if parts.len() <= 2 {
+        return None;
+    }
+    let middle = parts[1..parts.len() - 1].join(" ");
+    if middle.is_empty() {
+        None
+    } else {
+        Some(middle)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ContextMatch {
+    context: String,
+    filter: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 struct ContextRule {
     regex: Regex,
-    context: String,
+    entry: ContextMatch,
     score: usize,
 }
 
 #[derive(Debug, Clone, Default)]
 struct FileContexts {
-    exact: HashMap<String, String>,
+    exact: HashMap<String, Vec<ContextMatch>>,
     rules: Vec<ContextRule>,
     clean_text: String,
 }
 
 impl FileContexts {
     fn parse(text: &str) -> Self {
-        let mut exact = HashMap::new();
+        let mut exact: HashMap<String, Vec<ContextMatch>> = HashMap::new();
         let mut rules = Vec::new();
         let mut clean_text = String::new();
         for raw in text.lines() {
@@ -366,16 +418,18 @@ impl FileContexts {
             if context == "<<none>>" || !context.contains(':') {
                 continue;
             }
-            clean_text.push_str(pattern);
-            clean_text.push(' ');
-            clean_text.push_str(context);
+            clean_text.push_str(&parts.join(" "));
             clean_text.push('\n');
+            let item = ContextMatch {
+                context: context.to_string(),
+                filter: context_filter(&parts),
+            };
             if let Some(literal) = regex_literal(pattern) {
-                exact.insert(literal, context.to_string());
+                exact.entry(literal).or_default().push(item);
             } else if let Ok(regex) = Regex::new(&format!("^(?:{pattern})$")) {
                 rules.push(ContextRule {
                     regex,
-                    context: context.to_string(),
+                    entry: item,
                     score: regex_prefix_len(pattern),
                 });
             }
@@ -388,13 +442,24 @@ impl FileContexts {
     }
 
     fn lookup(&self, target: &str) -> Option<&str> {
-        if let Some(context) = self.exact.get(target) {
-            return Some(context.as_str());
+        self.lookup_kind(target, None)
+    }
+
+    fn lookup_kind(&self, target: &str, kind: Option<EntryKind>) -> Option<&str> {
+        if let Some(matches) = self.exact.get(target) {
+            for item in matches.iter().rev() {
+                if context_filter_matches(item.filter.as_deref(), kind) {
+                    return Some(item.context.as_str());
+                }
+            }
         }
         let mut best: Option<(usize, &str)> = None;
         for rule in &self.rules {
-            if rule.regex.is_match(target) && best.map_or(true, |(score, _)| rule.score >= score) {
-                best = Some((rule.score, rule.context.as_str()));
+            if context_filter_matches(rule.entry.filter.as_deref(), kind)
+                && rule.regex.is_match(target)
+                && best.map_or(true, |(score, _)| rule.score >= score)
+            {
+                best = Some((rule.score, rule.entry.context.as_str()));
             }
         }
         best.map(|(_, context)| context)
@@ -437,6 +502,21 @@ struct ProjectEntry {
     dev: u64,
     ino: u64,
     link_target: Option<String>,
+}
+
+struct CleanupDirs {
+    dirs: Vec<PathBuf>,
+    active: bool,
+}
+
+impl Drop for CleanupDirs {
+    fn drop(&mut self) {
+        if self.active {
+            for dir in &self.dirs {
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -553,7 +633,7 @@ fn collect_entries_walk(
                 dir.display()
             ));
         };
-        if prefix.is_empty() && name_str == PERMS_DIR {
+        if prefix.is_empty() && (name_str == PERMS_DIR || name_str.starts_with(".repack-")) {
             continue;
         }
         let rel = if prefix.is_empty() {
@@ -641,7 +721,12 @@ fn create_staging_tree(entries: &[ProjectEntry], stage: &Path) -> Result<(), Str
     Ok(())
 }
 
-fn debugfs_path(path: &str) -> String {
+fn debugfs_path(path: &str) -> Result<String, String> {
+    if path.chars().any(|c| c.is_control()) {
+        return Err(format!(
+            "Path contains control characters and cannot be used with debugfs: {path:?}"
+        ));
+    }
     let mut out = String::from("\"");
     for c in path.chars() {
         if c == '"' || c == '\\' {
@@ -650,15 +735,46 @@ fn debugfs_path(path: &str) -> String {
         out.push(c);
     }
     out.push('"');
-    out
+    Ok(out)
+}
+
+fn unique_suffix() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{nanos}", std::process::id())
 }
 
 fn temp_sibling(project_dir: &Path, tag: &str) -> PathBuf {
-    project_dir.join(format!(
-        ".repack-{tag}-{}-{}",
-        std::process::id(),
-        now_unix()
-    ))
+    project_dir.join(format!(".repack-{tag}-{}", unique_suffix()))
+}
+
+fn temp_output_sibling(output: &Path, tag: &str) -> PathBuf {
+    let parent = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = output
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("image");
+    parent.join(format!(".{name}.{tag}-{}.tmp", unique_suffix()))
+}
+
+fn replace_output(src: &Path, dst: &Path) -> Result<(), String> {
+    if cfg!(windows) && dst.exists() {
+        let _ = fs::remove_file(dst);
+    }
+    if let Err(err) = fs::rename(src, dst) {
+        let _ = fs::remove_file(src);
+        return Err(format!(
+            "Cannot move {} to {}: {err}",
+            src.display(),
+            dst.display()
+        ));
+    }
+    Ok(())
 }
 
 fn filter_debugfs_stdout(text: &str) -> String {
@@ -675,6 +791,14 @@ fn filter_debugfs_stderr(text: &str) -> String {
         .join("\n")
 }
 
+fn sload_loaded_fs_config(log: &str) -> bool {
+    log.lines().skip(1).any(|line| {
+        line.trim()
+            .to_ascii_lowercase()
+            .contains("fs_config entries")
+    })
+}
+
 fn tool_reported_error(log: &str) -> bool {
     log.lines().skip(1).any(|line| {
         let text = line.trim();
@@ -687,6 +811,7 @@ fn tool_reported_error(log: &str) -> bool {
             || lower.contains(" error:")
             || lower.contains("failed to load fs_config")
             || lower.contains("failed to set selinux")
+            || lower.contains("failed to ")
             || lower.contains("selected compression algorithm is not supported")
             || lower.contains("unknown compression algorithm")
             || lower.contains("not support selinux opts")
@@ -756,7 +881,10 @@ fn tar_number(field: &mut [u8], value: u64) -> Result<(), String> {
         field[..width - 1].copy_from_slice(text.as_bytes());
         field[width - 1] = 0;
         Ok(())
-    } else if width >= 9 {
+    } else if width >= 8 {
+        if width == 8 && value > 0x7fff_ffff_ffff_ffff {
+            return Err(format!("Value {value} is too large for tar header"));
+        }
         field.fill(0);
         field[width - 8..].copy_from_slice(&value.to_be_bytes());
         field[0] |= 0x80;
@@ -878,7 +1006,10 @@ fn write_erofs_tar<W: Write + ?Sized>(
             }
         }
         if !is_hardlink {
-            if let Some(context) = contexts.lookup(&target_path(&entry.rel, &info.mount_point)) {
+            if let Some(context) = contexts.lookup_kind(
+                &target_path(&entry.rel, &info.mount_point),
+                Some(entry_kind(entry)),
+            ) {
                 if !context.is_empty() {
                     pax_record(&mut pax, "SCHILY.xattr.security.selinux", context);
                 }
@@ -1145,7 +1276,8 @@ impl Kitchen {
         timestamp: u64,
         progress: Option<ProgressFn<'_>>,
     ) -> Result<String, String> {
-        let image_size = ext4_size(dir_size(project_dir));
+        let image_size = ext4_size(entries_allocated_size(entries));
+        let inode_count = (entries.len() as u64).saturating_add(1024).max(4096);
         let stage = temp_sibling(project_dir, "stage");
         let script_path = temp_sibling(project_dir, "debugfs");
         let result = (|| -> Result<String, String> {
@@ -1172,6 +1304,8 @@ impl Kitchen {
                 "4096".to_string(),
                 "-I".to_string(),
                 "256".to_string(),
+                "-N".to_string(),
+                inode_count.to_string(),
                 "-O".to_string(),
                 features,
                 "-d".to_string(),
@@ -1204,14 +1338,21 @@ impl Kitchen {
                 } else {
                     format!("/{}", entry.rel)
                 };
-                let quoted = debugfs_path(&dbg_path);
+                let quoted = debugfs_path(&dbg_path)?;
                 script.push_str(&format!("sif {quoted} uid {uid}\n"));
                 script.push_str(&format!("sif {quoted} gid {gid}\n"));
                 script.push_str(&format!("sif {quoted} mode 0{full_mode:o}\n"));
                 script.push_str(&format!("sif {quoted} mtime {timestamp}\n"));
-                if let Some(context) = contexts.lookup(&target_path(&entry.rel, &info.mount_point))
-                {
+                if let Some(context) = contexts.lookup_kind(
+                    &target_path(&entry.rel, &info.mount_point),
+                    Some(entry_kind(entry)),
+                ) {
                     if !context.is_empty() {
+                        if context.chars().any(|c| c.is_control()) {
+                            return Err(format!(
+                                "SELinux context contains control characters: {context:?}"
+                            ));
+                        }
                         script.push_str(&format!("ea_set {quoted} security.selinux {context}\n"));
                     }
                 }
@@ -1257,7 +1398,7 @@ impl Kitchen {
         compress_alg: &str,
         progress: Option<ProgressFn<'_>>,
     ) -> Result<String, String> {
-        let image_size = f2fs_size(dir_size(project_dir));
+        let image_size = f2fs_size(entries_allocated_size(entries));
         let stage: PathBuf = temp_sibling(project_dir, "stage");
         let fs_config_path = temp_sibling(project_dir, "fsconfig");
         let contexts_path = temp_sibling(project_dir, "contexts");
@@ -1365,8 +1506,11 @@ impl Kitchen {
                 &[],
                 None,
             )?;
-            if !ok || tool_reported_error(&log2) || !pack_out.is_file() {
-                return Err(format!("sload.f2fs failed. See log.\n{log1}{log2}"));
+            let fs_config_applied = entries.len() <= 1 || sload_loaded_fs_config(&log2);
+            if !ok || tool_reported_error(&log2) || !fs_config_applied || !pack_out.is_file() {
+                return Err(format!(
+                    "sload.f2fs failed or did not load fs_config. Use a sload_f2fs build with Android fs_config support (for example Arch android-tools). See log.\n{log1}{log2}"
+                ));
             }
             Ok(format!("{log1}{log2}"))
         })();
@@ -1469,9 +1613,8 @@ impl Kitchen {
         let name = image
             .file_stem()
             .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-            .ok_or("Image file has no valid name")?
-            .to_string();
+            .ok_or("Image file has no valid name")?;
+        let name = valid_image_name(name)?;
 
         fs::create_dir_all(out_root)
             .map_err(|e| format!("Cannot create {}: {e}", out_root.display()))?;
@@ -1516,6 +1659,10 @@ impl Kitchen {
         if final_dir.exists() {
             return Err(format!("Image \"{name}\" is already in this project."));
         }
+        let mut cleanup = CleanupDirs {
+            dirs: vec![final_dir.clone()],
+            active: true,
+        };
         let head = read_head(image, 4096)?;
         let mut log = String::new();
 
@@ -1531,7 +1678,6 @@ impl Kitchen {
             let (ok, out) = self.run("magiskboot", &args, &final_dir)?;
             log.push_str(&out);
             if !ok {
-                let _ = fs::remove_dir_all(&final_dir);
                 return Err("magiskboot unpack failed. See log.".to_string());
             }
             ImageInfo {
@@ -1545,6 +1691,7 @@ impl Kitchen {
             }
         } else {
             let tmp = project_dir.join(format!(".{name}.unpack"));
+            cleanup.dirs.push(tmp.clone());
             if tmp.exists() {
                 let _ = fs::remove_dir_all(&tmp);
             }
@@ -1633,6 +1780,7 @@ impl Kitchen {
         };
 
         write_info(&final_dir, &info)?;
+        cleanup.active = false;
         Ok(UnpackResult {
             info,
             dir: final_dir.to_string_lossy().into_owned(),
@@ -1772,20 +1920,8 @@ impl Kitchen {
         };
 
         let entries = collect_entries(&project_dir)?;
-        let pack_out = if sparse {
-            output_abs.with_file_name(format!(
-                ".{}.raw.tmp",
-                output_abs
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("image")
-            ))
-        } else {
-            output_abs.clone()
-        };
-        if pack_out.exists() {
-            let _ = fs::remove_file(&pack_out);
-        }
+        let pack_out = temp_output_sibling(&output_abs, "raw");
+        let _ = fs::remove_file(&pack_out);
 
         let pack_result = match fs_type.as_str() {
             "ext4" => self.repack_ext4(
@@ -1847,17 +1983,29 @@ impl Kitchen {
                 None,
                 None,
             );
+            let sparse_out = temp_output_sibling(&output_abs, "sparse");
+            let _ = fs::remove_file(&sparse_out);
             let args = vec![
                 pack_out.to_string_lossy().into_owned(),
-                output_abs.to_string_lossy().into_owned(),
+                sparse_out.to_string_lossy().into_owned(),
             ];
-            let (ok, out) = self.run("img2simg", &args, &project_dir)?;
-            log.push_str(&out);
+            let run_result = self.run("img2simg", &args, &project_dir);
             let _ = fs::remove_file(&pack_out);
-            if !ok || !output_abs.is_file() {
-                let _ = fs::remove_file(&output_abs);
+            let (ok, out) = match run_result {
+                Ok(result) => result,
+                Err(err) => {
+                    let _ = fs::remove_file(&sparse_out);
+                    return Err(err);
+                }
+            };
+            log.push_str(&out);
+            if !ok || !sparse_out.is_file() {
+                let _ = fs::remove_file(&sparse_out);
                 return Err(format!("img2simg failed. See log.\n{log}"));
             }
+            replace_output(&sparse_out, &output_abs)?;
+        } else {
+            replace_output(&pack_out, &output_abs)?;
         }
         Ok(log)
     }
@@ -1901,7 +2049,13 @@ impl Kitchen {
                 .map_err(|e| format!("Cannot rename project folder: {e}"))?;
         }
         meta.name = new_name;
-        write_project_meta(&target, &meta)
+        if let Err(err) = write_project_meta(&target, &meta) {
+            if target != project_dir {
+                let _ = fs::rename(&target, &project_dir);
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Unpack an image into an existing project folder.
@@ -1927,9 +2081,8 @@ impl Kitchen {
         let name = image
             .file_stem()
             .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-            .ok_or("Image file has no valid name")?
-            .to_string();
+            .ok_or("Image file has no valid name")?;
+        let name = valid_image_name(name)?;
         if project_dir.join(&name).exists() {
             return Err(format!("Image \"{name}\" is already in this project."));
         }
@@ -1963,10 +2116,19 @@ pub fn read_info(project_dir: &Path) -> Result<ImageInfo, String> {
     serde_json::from_str(&text).map_err(|e| format!("Bad image info file: {e}"))
 }
 
+fn write_text_atomic(path: &Path, text: &str) -> Result<(), String> {
+    let tmp = temp_output_sibling(path, "write");
+    if let Err(err) = fs::write(&tmp, text) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Cannot write {}: {err}", path.display()));
+    }
+    replace_output(&tmp, path)
+}
+
 fn write_info(project_dir: &Path, info: &ImageInfo) -> Result<(), String> {
     let path = project_dir.join(PERMS_DIR).join(INFO_FILE);
     let text = serde_json::to_string_pretty(info).map_err(|e| e.to_string())?;
-    fs::write(&path, text).map_err(|e| format!("Cannot write {}: {e}", path.display()))
+    write_text_atomic(&path, &text)
 }
 
 fn valid_project_name(name: &str) -> Result<String, String> {
@@ -1979,8 +2141,25 @@ fn valid_project_name(name: &str) -> Result<String, String> {
             "Project name cannot start with a dot or be \"rebuilt\": {name}"
         ));
     }
-    if name.contains(|c| matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')) {
+    if name.contains(|c| {
+        matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control()
+    }) {
         return Err(format!("Project name has invalid characters: {name}"));
+    }
+    Ok(name.to_string())
+}
+
+fn valid_image_name(name: &str) -> Result<String, String> {
+    if name.is_empty() || name == "." || name == ".." || name.starts_with('.') {
+        return Err(format!("Invalid image name: \"{name}\""));
+    }
+    if name.eq_ignore_ascii_case("rebuilt") {
+        return Err(format!("Image name cannot be \"rebuilt\": {name}"));
+    }
+    if name.contains(|c| {
+        matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control()
+    }) {
+        return Err(format!("Image name has invalid characters: {name}"));
     }
     Ok(name.to_string())
 }
@@ -1999,7 +2178,7 @@ fn read_project_meta(dir: &Path) -> Result<ProjectMeta, String> {
 fn write_project_meta(dir: &Path, meta: &ProjectMeta) -> Result<(), String> {
     let path = meta_path(dir);
     let text = serde_json::to_string_pretty(meta).map_err(|e| e.to_string())?;
-    fs::write(&path, text).map_err(|e| format!("Cannot write {}: {e}", path.display()))
+    write_text_atomic(&path, &text)
 }
 
 /// Return project metadata. Old single-image projects are moved into the new layout.
@@ -2018,13 +2197,14 @@ fn ensure_project(dir: &Path) -> Result<ProjectMeta, String> {
 
     // Old layout: the unpacked image sits directly in the project folder.
     let info = read_info(&dir)?;
+    let image_name = valid_image_name(&info.name)?;
     let entries: Vec<PathBuf> = fs::read_dir(&dir)
         .map_err(|e| format!("Cannot read {}: {e}", dir.display()))?
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|p| p.file_name().and_then(|n| n.to_str()) != Some(PROJECT_FILE))
         .collect();
-    let sub = dir.join(&info.name);
+    let sub = dir.join(&image_name);
     if sub.exists() {
         return Err(format!(
             "Cannot move old project into the new layout: {} already exists",
@@ -2032,13 +2212,19 @@ fn ensure_project(dir: &Path) -> Result<ProjectMeta, String> {
         ));
     }
     fs::create_dir(&sub).map_err(|e| format!("Cannot move old project: {e}"))?;
+    let mut moved: Vec<PathBuf> = Vec::new();
     for path in entries {
         let Some(file_name) = path.file_name() else {
             continue;
         };
         if let Err(err) = fs::rename(&path, sub.join(file_name)) {
+            for name in moved.iter().rev() {
+                let _ = fs::rename(sub.join(name), dir.join(name));
+            }
+            let _ = fs::remove_dir(&sub);
             return Err(format!("Cannot move old project files: {err}"));
         }
+        moved.push(file_name.to_os_string().into());
     }
     let fallback = dir
         .file_name()
@@ -2049,7 +2235,13 @@ fn ensure_project(dir: &Path) -> Result<ProjectMeta, String> {
         name: fallback,
         created: now_unix(),
     };
-    write_project_meta(&dir, &meta)?;
+    if let Err(err) = write_project_meta(&dir, &meta) {
+        for name in moved.iter().rev() {
+            let _ = fs::rename(sub.join(name), dir.join(name));
+        }
+        let _ = fs::remove_dir(&sub);
+        return Err(err);
+    }
     Ok(meta)
 }
 
@@ -2058,7 +2250,7 @@ fn project_summary(dir: &Path, meta: ProjectMeta) -> ProjectSummary {
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if !path.is_dir() {
+            if !entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
                 continue;
             }
             if entry.file_name().to_string_lossy().starts_with('.') {
@@ -2088,13 +2280,19 @@ fn folder_bytes(dir: &Path) -> u64 {
             return;
         };
         for entry in entries.flatten() {
-            let Ok(meta) = entry.metadata() else {
+            let Ok(file_type) = entry.file_type() else {
                 continue;
             };
-            if meta.is_dir() {
+            if file_type.is_dir() {
                 walk(&entry.path(), total);
-            } else if meta.is_file() {
-                *total += meta.len();
+            } else if file_type.is_file() {
+                if let Ok(meta) = entry.metadata() {
+                    *total += meta.len();
+                }
+            } else if file_type.is_symlink() {
+                if let Ok(meta) = fs::symlink_metadata(entry.path()) {
+                    *total += meta.len();
+                }
             }
         }
     }
@@ -2129,8 +2327,8 @@ pub fn list_projects(out_root: &Path) -> Vec<ProjectSummary> {
     };
     let mut dirs: Vec<PathBuf> = entries
         .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().map(|ft| ft.is_dir()).unwrap_or(false))
         .map(|e| e.path())
-        .filter(|p| p.is_dir())
         .collect();
     dirs.sort();
     for dir in dirs {
@@ -2259,36 +2457,26 @@ fn collect_default_perms(dir: &Path, rel: &str, lines: &mut Vec<String>) {
     }
 }
 
-/// Rough size of the files in a project folder, skipping `.perms`.
-fn dir_size(dir: &Path) -> u64 {
-    fn walk(dir: &Path, total: &mut u64) {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let name_len = entry.file_name().len() as u64;
-            let path = entry.path();
-            if path == dir.join(PERMS_DIR)
-                || entry.file_name().to_string_lossy().starts_with(".repack-")
-            {
-                continue;
-            }
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            *total += name_len;
-            if meta.is_dir() {
-                walk(&path, total);
-            } else if meta.is_file() {
-                *total += meta.len();
+/// Estimated allocated bytes for an unpacked tree. Accounts for one
+/// filesystem block per regular file and per inode, so images with many
+/// small files still have room for all entries.
+fn entries_allocated_size(entries: &[ProjectEntry]) -> u64 {
+    let mut total = 0u64;
+    for entry in entries.iter().skip(1) {
+        total = total.saturating_add(512);
+        if entry.is_dir {
+            total = total.saturating_add(4096);
+        } else if !entry.is_symlink && entry.file_type_mode == S_IFREG {
+            total = total.saturating_add(align_up(entry.size.max(1), 4096));
+        } else if entry.is_symlink {
+            let len = entry
+                .link_target
+                .as_ref()
+                .map_or(0, |target| target.len() as u64);
+            if len > 60 {
+                total = total.saturating_add(align_up(len, 4096));
             }
         }
-    }
-    let mut total = 0;
-    walk(dir, &mut total);
-    total += (total / 16384) * 256;
-    if total > 100 * 1024 * 1024 {
-        total += 16 * 1024 * 1024;
     }
     total
 }
@@ -2301,13 +2489,13 @@ fn align_up(value: u64, align: u64) -> u64 {
     }
 }
 
-fn ext4_size(dir_size: u64) -> u64 {
-    let with_slack = dir_size + dir_size / 16 + 4 * 1024 * 1024;
+fn ext4_size(allocated: u64) -> u64 {
+    let with_slack = allocated + allocated / 16 + 4 * 1024 * 1024;
     align_up(with_slack, 4096).max(16 * 1024 * 1024)
 }
 
-fn f2fs_size(dir_size: u64) -> u64 {
-    let size = ((64 + 16) * 1024 * 1024 + dir_size) as f64 * 1.15;
+fn f2fs_size(allocated: u64) -> u64 {
+    let size = ((64 + 16) * 1024 * 1024 + allocated) as f64 * 1.15;
     align_up(size as u64, 4096)
 }
 
@@ -2448,9 +2636,78 @@ mod tests {
         assert!(tool_reported_error(
             "$ sload.f2fs ...\nError: The selected compression algorithm is not supported\n"
         ));
+        assert!(tool_reported_error(
+            "$ sload.f2fs ...\nfailed to find system/bin/x in canned fs_config\n"
+        ));
         assert!(!tool_reported_error(
             "$ sload.f2fs ...\nInfo: format successful\n"
         ));
+    }
+
+    #[test]
+    fn validates_image_names_and_debugfs_paths() {
+        assert_eq!(valid_image_name("system").unwrap(), "system");
+        assert!(valid_image_name("").is_err());
+        assert!(valid_image_name(".hidden").is_err());
+        assert!(valid_image_name("..").is_err());
+        assert!(valid_image_name("rebuilt").is_err());
+        assert!(valid_image_name("a/b").is_err());
+        assert_eq!(debugfs_path("/bin/tool").unwrap(), "\"/bin/tool\"");
+        assert!(debugfs_path("/bin/bad\nname").is_err());
+        assert!(sload_loaded_fs_config(
+            "$ sload\nloaded 3 fs_config entries\n"
+        ));
+        assert!(!sload_loaded_fs_config("$ sload\nInfo: done\n"));
+    }
+
+    #[test]
+    fn file_contexts_respects_type_filters() {
+        let contexts = FileContexts::parse(
+            "/system/bin -d u:object_r:system_dir:s0\n/system/bin -- u:object_r:system_file:s0\n/system/link -l u:object_r:system_link:s0\n",
+        );
+        assert_eq!(
+            contexts.lookup_kind("/system/bin", Some(EntryKind::Dir)),
+            Some("u:object_r:system_dir:s0")
+        );
+        assert_eq!(
+            contexts.lookup_kind("/system/bin", Some(EntryKind::File)),
+            Some("u:object_r:system_file:s0")
+        );
+        assert_eq!(
+            contexts.lookup_kind("/system/link", Some(EntryKind::Symlink)),
+            Some("u:object_r:system_link:s0")
+        );
+        assert_eq!(
+            contexts.lookup_kind("/system/link", Some(EntryKind::File)),
+            None
+        );
+        assert!(contexts
+            .clean_text
+            .contains("/system/bin -d u:object_r:system_dir:s0"));
+        assert!(contexts
+            .clean_text
+            .contains("/system/bin -- u:object_r:system_file:s0"));
+    }
+
+    #[test]
+    fn tar_number_encodes_large_ids() {
+        let mut field = [0u8; 8];
+        tar_number(&mut field, 1000).unwrap();
+        assert_eq!(&field, b"0001750\0");
+
+        let mut field = [0u8; 8];
+        tar_number(&mut field, 3_000_000).unwrap();
+        assert_eq!(field[0] & 0x80, 0x80);
+        let mut decoded = field;
+        decoded[0] &= 0x7f;
+        assert_eq!(u64::from_be_bytes(decoded), 3_000_000);
+
+        let mut field = [0u8; 12];
+        tar_number(&mut field, 10 * 1024 * 1024 * 1024).unwrap();
+        assert_eq!(field[0] & 0x80, 0x80);
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&field[4..12]);
+        assert_eq!(u64::from_be_bytes(bytes), 10 * 1024 * 1024 * 1024);
     }
 
     #[test]

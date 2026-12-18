@@ -24,7 +24,7 @@
         </div>
 
         <nav class="nav" aria-label="Main">
-          <button class="nav-item active" data-view="home" type="button">
+          <button class="nav-item active" data-view="home" type="button" aria-current="page">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M4 10.5 12 4l8 6.5V20h-5.5v-5.5h-5V20H4z" />
             </svg>
@@ -135,7 +135,7 @@
               <span class="progress-stage" data-progress-stage>Working…</span>
               <span class="progress-pct" data-progress-pct></span>
             </div>
-            <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100">
+            <div class="progress-track" role="progressbar" aria-label="Progress" aria-valuemin="0" aria-valuemax="100">
               <div class="progress-bar" data-progress-bar></div>
             </div>
             <div class="progress-meta" data-progress-meta></div>
@@ -146,7 +146,7 @@
               <p class="muted" id="projectsPath"></p>
             </div>
             <div class="head-actions">
-              <input id="projectSearch" class="search-input" type="text" placeholder="Search projects or images" autocomplete="off" spellcheck="false" />
+              <input id="projectSearch" class="search-input" type="text" placeholder="Search projects or images" aria-label="Search projects or images" autocomplete="off" spellcheck="false" />
               <button id="btnRefreshProjects" class="btn tonal small" type="button">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 6.3M20 5v6h-6"/></svg>
                 Refresh
@@ -195,7 +195,7 @@
                 <span class="progress-stage" data-progress-stage>Working…</span>
                 <span class="progress-pct" data-progress-pct></span>
               </div>
-              <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100">
+              <div class="progress-track" role="progressbar" aria-label="Progress" aria-valuemin="0" aria-valuemax="100">
                 <div class="progress-bar" data-progress-bar></div>
               </div>
               <div class="progress-meta" data-progress-meta></div>
@@ -251,7 +251,7 @@
                   <span class="switch-sub">Write the output as an Android sparse image.</span>
                 </div>
                 <label class="switch">
-                  <input id="sparseToggle" type="checkbox" />
+                  <input id="sparseToggle" type="checkbox" aria-label="Sparse image" />
                   <span class="switch-track"></span>
                 </label>
               </div>
@@ -277,13 +277,14 @@
                     <span class="switch-sub">Enable transparent F2FS compression.</span>
                   </div>
                   <label class="switch">
-                    <input id="f2fsCompressToggle" type="checkbox" />
+                    <input id="f2fsCompressToggle" type="checkbox" aria-label="Compress files" />
                     <span class="switch-track"></span>
                   </label>
                 </div>
                 <div id="f2fsAlgRow" class="field hidden">
                   <label>F2FS compression algorithm</label>
                   <div id="f2fsAlgChips" class="chip-group" role="group" aria-label="F2FS compression algorithm"></div>
+                  <span class="small-note">LZO needs an sload build with LZO support.</span>
                 </div>
               </div>
             </div>
@@ -298,7 +299,7 @@
                 <span class="progress-stage" data-progress-stage>Working…</span>
                 <span class="progress-pct" data-progress-pct></span>
               </div>
-              <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100">
+              <div class="progress-track" role="progressbar" aria-label="Progress" aria-valuemin="0" aria-valuemax="100">
                 <div class="progress-bar" data-progress-bar></div>
               </div>
               <div class="progress-meta" data-progress-meta></div>
@@ -329,11 +330,11 @@
 
     <div id="toast" class="snackbar" role="status" aria-live="polite"></div>
 
-    <div id="confirmModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
+    <div id="confirmModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="confirmTitle" aria-describedby="confirmText">
       <div class="modal">
         <h3 id="confirmTitle">Delete project?</h3>
         <p id="confirmText" class="muted"></p>
-        <input id="confirmInput" class="modal-input hidden" type="text" autocomplete="off" spellcheck="false" />
+        <input id="confirmInput" class="modal-input hidden" type="text" aria-label="Value" autocomplete="off" spellcheck="false" />
         <div class="modal-actions">
           <button id="confirmCancel" class="btn text" type="button">Cancel</button>
           <button id="confirmOk" class="btn filled" type="button">OK</button>

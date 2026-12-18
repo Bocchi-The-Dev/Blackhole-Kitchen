@@ -6,6 +6,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   tests:
     name: Rust tests (Arch Linux)
@@ -65,8 +68,13 @@ jobs:
 
       - name: Build Arch package and repository
         run: |
+          set -euo pipefail
           bash packaging/arch/make-pkg.sh packaging/arch
-          pkg=$(ls packaging/arch/blackhole-kitchen-*.pkg.tar.zst)
+          pkg=$(find packaging/arch -maxdepth 1 -name 'blackhole-kitchen-*.pkg.tar.zst' -print -quit)
+          if [ -z "$pkg" ]; then
+            echo "No Arch package was built" >&2
+            exit 1
+          fi
           python3 packaging/arch/make-repo.py pages/arch/x86_64 "$pkg" "packaging/arch/.$(basename "$pkg").PKGINFO"
 
       - name: Upload Linux .deb artifact
@@ -91,14 +99,14 @@ jobs:
           if-no-files-found: error
 
       - name: Upload Pages artifact
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: actions/upload-pages-artifact@v3
         with:
           path: pages
 
   deploy-arch-repo:
     name: Publish Arch repository (GitHub Pages)
-    needs: linux
+    needs: [tests, linux]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:

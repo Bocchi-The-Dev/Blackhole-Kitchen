@@ -41,8 +41,10 @@ def main() -> int:
     builddate = fields.get("builddate", ["0"])[0]
     files = [line for line in file_list.splitlines() if line.strip()]
 
+    pkg_resolved = pkg.resolve()
     for old in repo_dir.glob("*.pkg.tar.zst"):
-        old.unlink()
+        if old.resolve() != pkg_resolved:
+            old.unlink()
     for pattern in (f"{name}.db*", f"{name}.files*"):
         for old in repo_dir.glob(pattern):
             old.unlink()
