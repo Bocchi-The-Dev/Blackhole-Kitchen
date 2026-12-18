@@ -1,8 +1,8 @@
 # Builds from the prebuilt binary in src-tauri/target/release.
 # Run "npm run build -- --no-bundle" in the repo root first.
 pkgname=blackhole-kitchen
-pkgver=0.1.0
-pkgrel=5
+pkgver=1.0.0
+pkgrel=1
 pkgdesc="Android image kitchen to unpack and repack Android images"
 arch=('x86_64')
 url="https://github.com/Bocchi-The-Dev/Blackhole-Kitchen"
