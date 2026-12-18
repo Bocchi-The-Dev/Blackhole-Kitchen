@@ -7,8 +7,32 @@ on:
   workflow_dispatch:
 
 jobs:
+  tests:
+    name: Rust tests (Arch Linux)
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:latest
+    steps:
+      - name: Install packages
+        run: |
+          pacman-key --init
+          pacman-key --populate archlinux
+          pacman -Syu --noconfirm --needed \
+            base-devel git nodejs rust pkgconf zstd openssl \
+            webkit2gtk-4.1 gtk3 libappindicator librsvg hicolor-icon-theme \
+            erofs-utils f2fs-tools e2fsprogs android-tools
+      - uses: actions/checkout@v4
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Run Rust tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib
+
   linux:
-    name: Test and build (Linux)
+    name: Build (Linux)
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -35,9 +59,6 @@ jobs:
 
       - name: Install npm dependencies
         run: npm ci
-
-      - name: Run Rust tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml --lib
 
       - name: Build app
         run: npm run build -- --bundles deb

@@ -58,7 +58,7 @@ The repo is public. CI publishes an unsigned pacman repository on GitHub Pages.
 1. Make the code change.
 2. Bump `pkgrel` in `packaging/arch/PKGBUILD` (for example `4` -> `5`).
 3. Commit and push to `main`.
-4. Wait for CI run `Test and build (Linux)`, `Publish Arch repository (GitHub Pages)` and `Build (Windows)` to pass.
+4. Wait for CI run `Rust tests (Arch Linux)`, `Build (Linux)`, `Publish Arch repository (GitHub Pages)` and `Build (Windows)` to pass.
 5. Package URL: `https://bocchi-the-dev.github.io/Blackhole-Kitchen/arch/x86_64/blackhole-kitchen-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst`.
 6. Install on Arch with `sudo pacman -U <file>` (or `sudo pacman -Sy blackhole-kitchen` after the user added the repo and `SigLevel = Optional TrustAll`).
 7. Relaunch the app. The installed binary is `/usr/bin/blackhole-kitchen`. Its tools are in `/usr/lib/Blackhole Kitchen/_up_/binaries/linux-x86_64/`.

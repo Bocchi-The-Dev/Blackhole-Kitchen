@@ -43,6 +43,11 @@ const COMPRESSIONS = {
   deflate: { label: "Deflate", max: 9, def: 6 },
 };
 
+const F2FS_ALGORITHMS = {
+  lz4: { label: "LZ4" },
+  lzo: { label: "LZO" },
+};
+
 const ICON_PARTITION =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M7 9h10M7 13h6"/></svg>';
 const ICON_BOOT =
@@ -65,6 +70,8 @@ const state = {
   sparse: false,
   compress: "lz4",
   level: 0,
+  f2fsCompress: false,
+  f2fsCompressAlg: "lz4",
   busy: false,
   search: "",
   progress: null,
@@ -749,6 +756,23 @@ function renderCompressChips() {
   });
 }
 
+function renderF2fsAlgChips() {
+  const wrap = $("f2fsAlgChips");
+  wrap.innerHTML = Object.entries(F2FS_ALGORITHMS)
+    .map(
+      ([id, info]) =>
+        `<button type="button" class="chip ${id === state.f2fsCompressAlg ? "selected" : ""}" data-f2fs-alg="${id}">${info.label}</button>`
+    )
+    .join("");
+  wrap.querySelectorAll("[data-f2fs-alg]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.f2fsCompressAlg = btn.dataset.f2fsAlg;
+      renderF2fsAlgChips();
+      refreshRepackOptions();
+    });
+  });
+}
+
 function refreshRepackOptions() {
   const cur = currentImage();
   const boot = !!(cur && cur.image.info.kind === "boot");
@@ -760,7 +784,7 @@ function refreshRepackOptions() {
   $("optionsHint").textContent = cur
     ? boot
       ? "Boot image project."
-      : "Choose filesystem, sparse mode and EROFS compression."
+      : "Choose filesystem, sparse mode and compression."
     : "Pick an image first.";
 
   const output = cur
@@ -773,7 +797,14 @@ function refreshRepackOptions() {
     renderCompressChips();
 
     const erofs = state.fsType === "erofs";
+    const f2fs = state.fsType === "f2fs";
     $("erofsOptions").classList.toggle("hidden", !erofs);
+    $("f2fsOptions").classList.toggle("hidden", !f2fs);
+    if (f2fs) {
+      $("f2fsCompressToggle").checked = state.f2fsCompress;
+      $("f2fsAlgRow").classList.toggle("hidden", !state.f2fsCompress);
+      renderF2fsAlgChips();
+    }
     $("sparseToggle").checked = state.sparse;
 
     const info = COMPRESSIONS[state.compress] || COMPRESSIONS.lz4;
@@ -816,6 +847,11 @@ async function repack() {
           state.fsType === "erofs" && state.compress !== "lz4"
             ? Number(state.level)
             : undefined,
+        f2fsCompress: state.fsType === "f2fs" ? state.f2fsCompress : undefined,
+        f2fsCompressAlg:
+          state.fsType === "f2fs" && state.f2fsCompress
+            ? state.f2fsCompressAlg
+            : undefined,
       };
   setBusy(true);
   startProgress("pack", "Preparing to repack image…");
@@ -832,7 +868,9 @@ async function repack() {
       : `${state.fsType.toUpperCase()}${state.sparse ? " sparse" : ""}${
           state.fsType === "erofs"
             ? ` / ${state.compress}${state.compress !== "lz4" ? ` level ${state.level}` : ""}`
-            : ""
+            : state.fsType === "f2fs" && state.f2fsCompress
+              ? ` / ${state.f2fsCompressAlg} compression`
+              : ""
         }`;
     appendLog(`Repacked to ${output} (${summary})`, "log-ok");
     toast(`Repacked ${cur.image.info.name}.img`);
@@ -974,6 +1012,11 @@ repackSelect.addEventListener("change", () => {
 
 $("sparseToggle").addEventListener("change", (e) => {
   state.sparse = e.target.checked;
+});
+
+$("f2fsCompressToggle").addEventListener("change", (e) => {
+  state.f2fsCompress = e.target.checked;
+  refreshRepackOptions();
 });
 
 $("levelRange").addEventListener("input", (e) => {

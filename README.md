@@ -15,9 +15,17 @@ Supported images:
 
 Bundled command line tools do the heavy work:
 
-- `imgkit` (from MIO-KITCHEN) unpacks and repacks ext4, erofs and f2fs images, including fs_config and file_contexts.
+- `imgkit` (from MIO-KITCHEN) unpacks ext4, erofs and f2fs images, including fs_config and file_contexts.
+- System `mkfs.ext4` and `debugfs` (e2fsprogs) repack ext4 images. `debugfs` applies owners, modes, timestamps and SELinux labels.
+- System `mkfs.erofs` (erofs-utils 1.7.1 or newer, with Zstd support for Zstd compression) repacks erofs images from a tar stream, including owners, modes, timestamps and SELinux labels.
+- System `mkfs.f2fs` (f2fs-tools) and `sload_f2fs` (android-tools) or `sload.f2fs` repack f2fs images, including owners, modes, timestamps, SELinux labels and F2FS compression.
 - `magiskboot` unpacks and repacks boot images.
 - `img2simg` converts a raw image back to sparse format when the source image was sparse.
+
+Repack needs the system filesystem tools on `PATH`:
+
+- Arch Linux: `sudo pacman -S erofs-utils f2fs-tools e2fsprogs android-tools`
+- Debian/Ubuntu: `sudo apt install erofs-utils f2fs-tools e2fsprogs` for EXT4 and EROFS. For F2FS, use a `sload_f2fs` that supports Android `fs_config` and LZ4 (Arch `android-tools` provides one); the Ubuntu `f2fs-tools` `sload.f2fs` ignores `fs_config` and has no LZ4 compression. Ubuntu's `erofs-utils` also has no Zstd support.
 
 The app is in `src-tauri/` (Rust). The UI is plain HTML, CSS and JS in `ui/`. It follows a Material 3 Expressive style with a sidebar for Home, Unpack and Repack, and a light/dark theme switch.
 
@@ -31,6 +39,7 @@ The app is in `src-tauri/` (Rust). The UI is plain HTML, CSS and JS in `ui/`. It
 - Repack a filesystem project as EXT4, EROFS or F2FS (or keep the original type).
 - Choose raw or sparse output for filesystem images.
 - For EROFS, choose the compression algorithm (LZ4, LZ4 HC, Zstd, LZMA, Deflate) and level.
+- For F2FS, choose compression and the algorithm (LZ4 or LZO; LZO needs a `sload_f2fs` or `sload.f2fs` built with LZO support).
 
 ### Arch Linux package
 
@@ -91,8 +100,9 @@ The tools come from [MIO-KITCHEN-SOURCE](https://github.com/ColdWindScholar/MIO-
 
 `.github/workflows/ci.yml` runs on GitHub Actions for pushes, pull requests and manual runs:
 
-- **Linux:** runs the Rust tests, builds the portable binary, packages the `.deb` and the Arch package (`.pkg.tar.zst`), and builds the pacman repository in `pages/arch/x86_64/`. It uploads the `.deb`, the portable binary, the Arch package and the Pages artifact.
+- **Rust tests (Arch Linux):** runs the Rust tests in an Arch Linux container with the same filesystem tools as the Arch package (`erofs-utils`, `f2fs-tools`, `android-tools`, `e2fsprogs`).
+- **Build (Linux):** builds the portable binary, packages the `.deb` and the Arch package (`.pkg.tar.zst`), and builds the pacman repository in `pages/arch/x86_64/`. It uploads the `.deb`, the portable binary, the Arch package and the Pages artifact.
 - **Publish Arch repository:** deploys the pacman repository to GitHub Pages on pushes to `main`.
 - **Windows:** builds the NSIS installer.
 
-The Arch package is made from the same portable Linux binary as the `.deb`, so CI does not need Docker or an Arch container. Locally, `packaging/arch/PKGBUILD` still works with `makepkg` on Arch.
+The Arch package is made from the same portable Linux binary as the `.deb`, so the build job does not need Docker or an Arch container. The test job runs in an Arch Linux container. Locally, `packaging/arch/PKGBUILD` still works with `makepkg` on Arch.

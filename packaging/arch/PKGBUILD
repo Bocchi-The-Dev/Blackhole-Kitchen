@@ -2,12 +2,12 @@
 # Run "npm run build -- --no-bundle" in the repo root first.
 pkgname=blackhole-kitchen
 pkgver=0.1.0
-pkgrel=4
+pkgrel=5
 pkgdesc="Android image kitchen to unpack and repack Android images"
 arch=('x86_64')
 url="https://github.com/Bocchi-The-Dev/Blackhole-Kitchen"
 license=('GPL-3.0-only')
-depends=('webkit2gtk-4.1' 'gtk3' 'libappindicator' 'librsvg' 'hicolor-icon-theme')
+depends=('webkit2gtk-4.1' 'gtk3' 'libappindicator' 'librsvg' 'hicolor-icon-theme' 'erofs-utils' 'f2fs-tools' 'e2fsprogs' 'android-tools')
 options=('!debug')
 source=()
 

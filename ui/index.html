@@ -269,6 +269,23 @@
                   <input id="levelRange" type="range" min="1" max="9" step="1" value="6" />
                 </div>
               </div>
+
+              <div id="f2fsOptions" class="sub-panel hidden">
+                <div class="switch-row">
+                  <div>
+                    <span class="switch-title">Compress files</span>
+                    <span class="switch-sub">Enable transparent F2FS compression.</span>
+                  </div>
+                  <label class="switch">
+                    <input id="f2fsCompressToggle" type="checkbox" />
+                    <span class="switch-track"></span>
+                  </label>
+                </div>
+                <div id="f2fsAlgRow" class="field hidden">
+                  <label>F2FS compression algorithm</label>
+                  <div id="f2fsAlgChips" class="chip-group" role="group" aria-label="F2FS compression algorithm"></div>
+                </div>
+              </div>
             </div>
 
             <div class="output-row">
