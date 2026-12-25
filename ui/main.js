@@ -75,6 +75,9 @@ const state = {
   busy: false,
   search: "",
   progress: null,
+  homeDirty: true,
+  projectsDirty: true,
+  lastFsOriginal: null,
 };
 
 const STAGE_LABELS = {
@@ -83,8 +86,11 @@ const STAGE_LABELS = {
   sparse: "Converting to sparse image",
 };
 
+const HTML_ESC_RE = /[&<>"']/;
 function escapeHtml(text) {
-  return String(text)
+  const s = String(text);
+  if (!HTML_ESC_RE.test(s)) return s;
+  return s
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
@@ -126,13 +132,33 @@ function toast(message, isError) {
   toastTimer = setTimeout(() => el.classList.remove("show"), 3200);
 }
 
+const MAX_LOG_NODES = 200;
+const MAX_LOG_CHARS = 250000;
+let logChars = 0;
+let logScrollRaf = 0;
+
 function appendLog(text, cls) {
   if (!text) return;
+  const line = text.endsWith("\n") ? text : text + "\n";
   const span = document.createElement("span");
   if (cls) span.className = cls;
-  span.textContent = text.endsWith("\n") ? text : text + "\n";
+  span.textContent = line;
   logBox.appendChild(span);
-  logBox.scrollTop = logBox.scrollHeight;
+  logChars += line.length;
+  while (
+    logBox.childNodes.length > MAX_LOG_NODES ||
+    (logChars > MAX_LOG_CHARS && logBox.childNodes.length > 1)
+  ) {
+    const first = logBox.firstChild;
+    logChars -= first.textContent ? first.textContent.length : 0;
+    logBox.removeChild(first);
+  }
+  if (!logScrollRaf) {
+    logScrollRaf = requestAnimationFrame(() => {
+      logScrollRaf = 0;
+      logBox.scrollTop = logBox.scrollHeight;
+    });
+  }
 }
 
 function setBusy(busy) {
@@ -153,42 +179,79 @@ function setBusy(busy) {
 
 /* ---------- Progress ---------- */
 
+const progressPanels = Array.from(document.querySelectorAll("[data-progress]")).map((panel) => ({
+  panel,
+  stage: panel.querySelector("[data-progress-stage]"),
+  pct: panel.querySelector("[data-progress-pct]"),
+  bar: panel.querySelector("[data-progress-bar]"),
+  track: panel.querySelector(".progress-track"),
+  meta: panel.querySelector("[data-progress-meta]"),
+}));
+let progressRaf = 0;
+let lastProgressStage = "";
+let lastProgressPct = "";
+let lastProgressMeta = "";
+let lastProgressAria = "";
+
 function renderProgress() {
+  progressRaf = 0;
   const p = state.progress;
-  document.querySelectorAll("[data-progress]").forEach((panel) => {
-    panel.classList.toggle("hidden", !p);
-    if (!p) return;
-    const percent =
-      typeof p.percent === "number" && Number.isFinite(p.percent)
-        ? Math.max(0, Math.min(100, p.percent))
-        : null;
-    const indeterminate = percent === null;
-    panel.classList.toggle("indeterminate", indeterminate);
-    panel.querySelector("[data-progress-stage]").textContent =
-      STAGE_LABELS[p.stage] || "Working…";
-    panel.querySelector("[data-progress-pct]").textContent =
-      percent === null ? "" : `${percent.toFixed(1)}%`;
-    panel.querySelector("[data-progress-bar]").style.width = indeterminate
-      ? "40%"
-      : `${percent}%`;
-    const track = panel.querySelector(".progress-track");
-    track.setAttribute("aria-label", STAGE_LABELS[p.stage] || "Progress");
-    if (indeterminate) {
-      track.removeAttribute("aria-valuenow");
-    } else {
-      track.setAttribute("aria-valuenow", String(Math.round(percent)));
+  if (!p) {
+    for (const ref of progressPanels) {
+      ref.panel.classList.add("hidden");
     }
-    const parts = [];
-    if (p.label) parts.push(p.label);
-    if (
-      typeof p.done === "number" &&
-      typeof p.total === "number" &&
-      p.total > 0
-    ) {
-      parts.push(`${p.done} / ${p.total} files`);
+    lastProgressStage = "";
+    lastProgressPct = "";
+    lastProgressMeta = "";
+    lastProgressAria = "";
+    return;
+  }
+  const percent =
+    typeof p.percent === "number" && Number.isFinite(p.percent)
+      ? Math.max(0, Math.min(100, p.percent))
+      : null;
+  const indeterminate = percent === null;
+  const stageText = STAGE_LABELS[p.stage] || "Working…";
+  const pctText = indeterminate ? "" : `${percent.toFixed(1)}%`;
+  const parts = [];
+  if (p.label) parts.push(p.label);
+  if (typeof p.done === "number" && typeof p.total === "number" && p.total > 0) {
+    parts.push(`${p.done} / ${p.total} files`);
+  }
+  const metaText = parts.join(" · ");
+  const ariaVal = indeterminate ? "" : String(Math.round(percent));
+  const scale = indeterminate ? "" : `scaleX(${percent / 100})`;
+
+  const stageChanged = stageText !== lastProgressStage;
+  const pctChanged = pctText !== lastProgressPct;
+  const metaChanged = metaText !== lastProgressMeta;
+  const ariaChanged = ariaVal !== lastProgressAria;
+
+  for (const ref of progressPanels) {
+    ref.panel.classList.remove("hidden");
+    ref.panel.classList.toggle("indeterminate", indeterminate);
+    if (stageChanged) {
+      ref.stage.textContent = stageText;
+      ref.track.setAttribute("aria-label", stageText);
     }
-    panel.querySelector("[data-progress-meta]").textContent = parts.join(" · ");
-  });
+    if (pctChanged) ref.pct.textContent = pctText;
+    ref.bar.style.transform = scale;
+    if (ariaChanged) {
+      if (indeterminate) ref.track.removeAttribute("aria-valuenow");
+      else ref.track.setAttribute("aria-valuenow", ariaVal);
+    }
+    if (metaChanged) ref.meta.textContent = metaText;
+  }
+  lastProgressStage = stageText;
+  lastProgressPct = pctText;
+  lastProgressMeta = metaText;
+  lastProgressAria = ariaVal;
+}
+
+function scheduleProgressRender() {
+  if (!progressRaf) {
+    progressRaf = requestAnimationFrame(renderProgress);
+  }
 }
 
 function startProgress(stage, label) {
@@ -199,10 +262,14 @@ function startProgress(stage, label) {
 function onProgress(update) {
   if (!state.progress || !update || typeof update !== "object") return;
   state.progress = { ...state.progress, ...update };
-  renderProgress();
+  scheduleProgressRender();
 }
 
 function clearProgress() {
+  if (progressRaf) {
+    cancelAnimationFrame(progressRaf);
+    progressRaf = 0;
+  }
   state.progress = null;
   renderProgress();
 }
@@ -247,10 +314,10 @@ function setView(view) {
   const meta = VIEW_META[view] || VIEW_META.home;
   $("pageTitle").textContent = meta.title;
   $("pageSubtitle").textContent = meta.subtitle;
-  if (view === "home") {
+  if (view === "home" && state.homeDirty) {
     renderHome();
   }
-  if (view === "projects") {
+  if (view === "projects" && state.projectsDirty) {
     renderProjects();
   }
   if (view === "repack") {
@@ -286,6 +353,7 @@ function updateStats() {
 }
 
 function renderHome() {
+  state.homeDirty = false;
   updateStats();
   updateWorkPath();
   if (!state.projects.length) {
@@ -298,10 +366,6 @@ function renderHome() {
           <button class="btn filled small" type="button" id="emptyCreateBtn">New project</button>
         </div>
       </div>`;
-    const unpackBtn = $("emptyUnpackBtn");
-    if (unpackBtn) unpackBtn.addEventListener("click", () => setView("unpack"));
-    const createBtn = $("emptyCreateBtn");
-    if (createBtn) createBtn.addEventListener("click", createProject);
     return;
   }
 
@@ -341,38 +405,20 @@ function renderHome() {
       </article>`;
     })
     .join("");
-
-  projectGrid.querySelectorAll("[data-delete]").forEach((btn) => {
-    btn.addEventListener("click", () => deleteProject(btn.dataset.delete));
-  });
-  projectGrid.querySelectorAll("[data-manage]").forEach((btn) => {
-    btn.addEventListener("click", () => setView("projects"));
-  });
-  projectGrid.querySelectorAll("[data-repack-first]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      if (btn.dataset.repackFirst) goRepack(btn.dataset.repackFirst);
-    });
-  });
 }
 
 /* ---------- Projects page ---------- */
 
 function projectMatches(project, query) {
   if (!query) return true;
-  const haystack = [
-    project.name,
-    project.dir,
-    ...project.images.flatMap((img) => [img.info.name, img.info.fs_type, img.info.source]),
-  ]
-    .join(" ")
-    .toLowerCase();
-  return haystack.includes(query);
+  return project._searchText.includes(query);
 }
 
 function renderProjects() {
+  state.projectsDirty = false;
   updateWorkPath();
   const query = state.search.trim().toLowerCase();
-  const projects = state.projects.filter((p) => projectMatches(p, query));
+  const projects = query ? state.projects.filter((p) => projectMatches(p, query)) : state.projects;
 
   if (!projects.length) {
     projectsList.innerHTML = `
@@ -381,8 +427,6 @@ function renderProjects() {
         <span>${state.projects.length ? "Try another search." : "Create a project, then add images to it with the file picker."}</span>
         ${state.projects.length ? "" : '<button class="btn filled small" type="button" id="emptyNewProject">New project</button>'}
       </div>`;
-    const newBtn = $("emptyNewProject");
-    if (newBtn) newBtn.addEventListener("click", createProject);
     return;
   }
 
@@ -447,25 +491,6 @@ function renderProjects() {
       </article>`;
     })
     .join("");
-
-  projectsList.querySelectorAll("[data-repack-image]").forEach((btn) => {
-    btn.addEventListener("click", () => goRepack(btn.dataset.repackImage));
-  });
-  projectsList.querySelectorAll("[data-remove-image]").forEach((btn) => {
-    btn.addEventListener("click", () => removeImage(btn.dataset.project, btn.dataset.removeImage));
-  });
-  projectsList.querySelectorAll("[data-add-image]").forEach((btn) => {
-    btn.addEventListener("click", () => addImage(btn.dataset.addImage));
-  });
-  projectsList.querySelectorAll("[data-open-folder]").forEach((btn) => {
-    btn.addEventListener("click", () => openFolder(btn.dataset.openFolder));
-  });
-  projectsList.querySelectorAll("[data-rename]").forEach((btn) => {
-    btn.addEventListener("click", () => renameProject(btn.dataset.rename));
-  });
-  projectsList.querySelectorAll("[data-delete-project]").forEach((btn) => {
-    btn.addEventListener("click", () => deleteProject(btn.dataset.deleteProject));
-  });
 }
 
 /* ---------- Project actions ---------- */
@@ -475,10 +500,22 @@ async function scanProjects() {
   const dir = workDir();
   if (!dir) return;
   try {
-    state.projects = await invoke("scan_projects", { outDir: dir });
+    const projects = await invoke("scan_projects", { outDir: dir });
+    for (const p of projects) {
+      p._searchText = [
+        p.name,
+        p.dir,
+        ...p.images.flatMap((img) => [img.info.name, img.info.fs_type, img.info.source]),
+      ]
+        .join(" ")
+        .toLowerCase();
+    }
+    state.projects = projects;
+    state.homeDirty = true;
+    state.projectsDirty = true;
     const exists = state.projects.some((p) => p.images.some((img) => img.dir === state.repackImage));
     if (!exists) state.repackImage = "";
-    renderHome();
+    if (state.view === "home") renderHome();
     if (state.view === "projects") renderProjects();
     if (state.view === "repack") {
       const previous = state.repackImage;
@@ -768,62 +805,56 @@ function renderDetails() {
     <span class="detail-pill">Folder: <code>${escapeHtml(cur.image.dir)}</code></span>`;
 }
 
+function updateChipSelection(container, attr, activeValue) {
+  for (const btn of container.children) {
+    const selected = btn.dataset[attr] === activeValue;
+    btn.classList.toggle("selected", selected);
+    btn.setAttribute("aria-pressed", String(selected));
+  }
+}
+
 function renderFsChips() {
   const wrap = $("fsChips");
   const cur = currentImage();
-  wrap.innerHTML = FS_TYPES.map((fs) => {
-    const selected = fs.id === state.fsType;
-    const suffix =
-      cur && cur.image.info.kind !== "boot" && fs.id === cur.image.info.fs_type
-        ? " <small>(original)</small>"
-        : "";
-    return `<button type="button" class="chip ${selected ? "selected" : ""}" data-fs="${fs.id}" aria-pressed="${selected}">${fs.label}${suffix}</button>`;
-  }).join("");
-  wrap.querySelectorAll("[data-fs]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.fsType = btn.dataset.fs;
-      renderFsChips();
-      refreshRepackOptions();
-    });
-  });
+  const original = cur && cur.image.info.kind !== "boot" ? cur.image.info.fs_type : "";
+  if (wrap.children.length !== FS_TYPES.length || state.lastFsOriginal !== original) {
+    state.lastFsOriginal = original;
+    wrap.innerHTML = FS_TYPES.map((fs) => {
+      const selected = fs.id === state.fsType;
+      const suffix = fs.id === original ? " <small>(original)</small>" : "";
+      return `<button type="button" class="chip ${selected ? "selected" : ""}" data-fs="${fs.id}" aria-pressed="${selected}">${fs.label}${suffix}</button>`;
+    }).join("");
+  } else {
+    updateChipSelection(wrap, "fs", state.fsType);
+  }
 }
 
 function renderCompressChips() {
   const wrap = $("compressChips");
-  wrap.innerHTML = Object.entries(COMPRESSIONS)
-    .map(
-      ([id, info]) =>
-        `<button type="button" class="chip ${id === state.compress ? "selected" : ""}" data-compress="${id}" aria-pressed="${id === state.compress}">${info.label}</button>`
-    )
-    .join("");
-  wrap.querySelectorAll("[data-compress]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const id = btn.dataset.compress;
-      if (state.compress !== id) {
-        state.compress = id;
-        state.level = COMPRESSIONS[id].def;
-      }
-      renderCompressChips();
-      refreshRepackOptions();
-    });
-  });
+  if (!wrap.children.length) {
+    wrap.innerHTML = Object.entries(COMPRESSIONS)
+      .map(
+        ([id, info]) =>
+          `<button type="button" class="chip ${id === state.compress ? "selected" : ""}" data-compress="${id}" aria-pressed="${id === state.compress}">${info.label}</button>`
+      )
+      .join("");
+  } else {
+    updateChipSelection(wrap, "compress", state.compress);
+  }
 }
 
 function renderF2fsAlgChips() {
   const wrap = $("f2fsAlgChips");
-  wrap.innerHTML = Object.entries(F2FS_ALGORITHMS)
-    .map(
-      ([id, info]) =>
-        `<button type="button" class="chip ${id === state.f2fsCompressAlg ? "selected" : ""}" data-f2fs-alg="${id}" aria-pressed="${id === state.f2fsCompressAlg}">${info.label}</button>`
-    )
-    .join("");
-  wrap.querySelectorAll("[data-f2fs-alg]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.f2fsCompressAlg = btn.dataset.f2fsAlg;
-      renderF2fsAlgChips();
-      refreshRepackOptions();
-    });
-  });
+  if (!wrap.children.length) {
+    wrap.innerHTML = Object.entries(F2FS_ALGORITHMS)
+      .map(
+        ([id, info]) =>
+          `<button type="button" class="chip ${id === state.f2fsCompressAlg ? "selected" : ""}" data-f2fs-alg="${id}" aria-pressed="${id === state.f2fsCompressAlg}">${info.label}</button>`
+      )
+      .join("");
+  } else {
+    updateChipSelection(wrap, "f2fsAlg", state.f2fsCompressAlg);
+  }
 }
 
 function refreshRepackOptions() {
@@ -1042,8 +1073,62 @@ $("btnUnpack").addEventListener("click", unpack);
 $("btnPickImage").addEventListener("click", pickImage);
 $("btnPickFolder").addEventListener("click", pickFolder);
 $("btnRepack").addEventListener("click", repack);
-$("btnClearLog").addEventListener("click", () => (logBox.textContent = ""));
+$("btnClearLog").addEventListener("click", () => {
+  logBox.textContent = "";
+  logChars = 0;
+});
 $("themeToggle").addEventListener("click", toggleTheme);
+
+projectGrid.addEventListener("click", (e) => {
+  const btn = e.target.closest("button");
+  if (!btn || btn.disabled) return;
+  if (btn.id === "emptyUnpackBtn") setView("unpack");
+  else if (btn.id === "emptyCreateBtn") createProject();
+  else if (btn.dataset.delete) deleteProject(btn.dataset.delete);
+  else if (btn.dataset.manage) setView("projects");
+  else if (btn.dataset.repackFirst) goRepack(btn.dataset.repackFirst);
+});
+
+projectsList.addEventListener("click", (e) => {
+  const btn = e.target.closest("button");
+  if (!btn || btn.disabled) return;
+  if (btn.id === "emptyNewProject") createProject();
+  else if (btn.dataset.repackImage) goRepack(btn.dataset.repackImage);
+  else if (btn.dataset.removeImage) removeImage(btn.dataset.project, btn.dataset.removeImage);
+  else if (btn.dataset.addImage) addImage(btn.dataset.addImage);
+  else if (btn.dataset.openFolder) openFolder(btn.dataset.openFolder);
+  else if (btn.dataset.rename) renameProject(btn.dataset.rename);
+  else if (btn.dataset.deleteProject) deleteProject(btn.dataset.deleteProject);
+});
+
+$("fsChips").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-fs]");
+  if (!btn || btn.disabled) return;
+  if (state.fsType !== btn.dataset.fs) {
+    state.fsType = btn.dataset.fs;
+    refreshRepackOptions();
+  }
+});
+
+$("compressChips").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-compress]");
+  if (!btn || btn.disabled) return;
+  const id = btn.dataset.compress;
+  if (state.compress !== id) {
+    state.compress = id;
+    state.level = COMPRESSIONS[id].def;
+    refreshRepackOptions();
+  }
+});
+
+$("f2fsAlgChips").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-f2fs-alg]");
+  if (!btn || btn.disabled) return;
+  if (state.f2fsCompressAlg !== btn.dataset.f2fsAlg) {
+    state.f2fsCompressAlg = btn.dataset.f2fsAlg;
+    refreshRepackOptions();
+  }
+});
 
 $("confirmCancel").addEventListener("click", () => closeModal(false));
 $("confirmOk").addEventListener("click", () => closeModal(true));

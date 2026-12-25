@@ -1,11 +1,14 @@
-use regex::Regex;
+use regex::{Regex, RegexSet};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SPARSE_MAGIC: [u8; 4] = [0x3a, 0xff, 0x26, 0xed];
 const PERMS_DIR: &str = ".perms";
@@ -117,6 +120,16 @@ fn emit_progress(
     }
 }
 
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
 /// Parse one imgkit progress line, for example
 /// `system.img extracting... 12.5% [1000/8034]`.
 pub fn parse_progress_line(line: &str) -> Option<Progress> {
@@ -139,17 +152,17 @@ pub fn parse_progress_line(line: &str) -> Option<Progress> {
     if let Some(open) = rest.find('[') {
         if let Some(close) = rest[open + 1..].find(']') {
             let inner = &rest[open + 1..open + 1 + close];
-            let parts: Vec<&str> = inner.split('/').collect();
-            if parts.len() == 2 {
-                done = parts[0].trim().parse().ok();
-                total = parts[1].trim().parse().ok();
+            if let Some((d, t)) = inner.split_once('/') {
+                if !t.contains('/') {
+                    done = d.trim().parse().ok();
+                    total = t.trim().parse().ok();
+                }
             }
         }
     }
-    let lower = label.to_ascii_lowercase();
-    let stage = if lower.contains("extract") {
+    let stage = if contains_ascii_ignore_case(label, "extract") {
         "unpack"
-    } else if lower.contains("pack") {
+    } else if contains_ascii_ignore_case(label, "pack") {
         "pack"
     } else {
         "work"
@@ -163,36 +176,84 @@ pub fn parse_progress_line(line: &str) -> Option<Progress> {
     })
 }
 
-/// Read a child pipe to the end on a thread. Send each line on `lines` and
-/// return the full raw text for the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineFilter {
+    None,
+    DebugfsStdout,
+    DebugfsStderr,
+}
+
+fn keep_filtered_line(line: &[u8], filter: LineFilter) -> bool {
+    match filter {
+        LineFilter::None => true,
+        LineFilter::DebugfsStdout => !line.starts_with(b"debugfs: "),
+        LineFilter::DebugfsStderr => !(line.starts_with(b"debugfs ") && line.contains(&b'(')),
+    }
+}
+
+fn maybe_send_progress_line(line: &[u8], lines: &Option<std::sync::mpsc::Sender<String>>) {
+    let Some(tx) = lines else {
+        return;
+    };
+    if !line.contains(&b'%') {
+        return;
+    }
+    let text = String::from_utf8_lossy(line);
+    let trimmed = text.trim();
+    if !trimmed.is_empty() {
+        let _ = tx.send(trimmed.to_string());
+    }
+}
+
+/// Read a child pipe to the end on a thread. Send candidate progress lines on
+/// `lines` (when present) and return the full filtered text for the log.
 fn spawn_reader<R: Read + Send + 'static>(
     pipe: Option<R>,
-    lines: std::sync::mpsc::Sender<String>,
+    lines: Option<std::sync::mpsc::Sender<String>>,
+    filter: LineFilter,
 ) -> std::thread::JoinHandle<String> {
     std::thread::spawn(move || {
-        let mut raw: Vec<u8> = Vec::new();
-        let mut line: Vec<u8> = Vec::new();
-        let mut buf = [0u8; 8192];
         let Some(mut pipe) = pipe else {
             return String::new();
         };
+        let mut raw: Vec<u8> = Vec::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        let need_lines = lines.is_some() || filter != LineFilter::None;
+        if !need_lines {
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => raw.extend_from_slice(&buf[..n]),
+                    Err(_) => break,
+                }
+            }
+            return String::from_utf8_lossy(&raw).into_owned();
+        }
+        let mut line: Vec<u8> = Vec::new();
         loop {
             match pipe.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    raw.extend_from_slice(&buf[..n]);
-                    for &b in &buf[..n] {
-                        if b == b'\r' || b == b'\n' {
+                    let chunk = &buf[..n];
+                    if filter == LineFilter::None {
+                        raw.extend_from_slice(chunk);
+                    }
+                    let mut rest = chunk;
+                    while !rest.is_empty() {
+                        if let Some(pos) = rest.iter().position(|&b| b == b'\r' || b == b'\n') {
+                            line.extend_from_slice(&rest[..pos]);
                             if !line.is_empty() {
-                                let text = String::from_utf8_lossy(&line);
-                                let trimmed = text.trim();
-                                if !trimmed.is_empty() {
-                                    let _ = lines.send(trimmed.to_string());
+                                if filter != LineFilter::None && keep_filtered_line(&line, filter) {
+                                    raw.extend_from_slice(&line);
+                                    raw.push(b'\n');
                                 }
+                                maybe_send_progress_line(&line, &lines);
                                 line.clear();
                             }
+                            rest = &rest[pos + 1..];
                         } else {
-                            line.push(b);
+                            line.extend_from_slice(rest);
+                            break;
                         }
                     }
                 }
@@ -200,11 +261,11 @@ fn spawn_reader<R: Read + Send + 'static>(
             }
         }
         if !line.is_empty() {
-            let text = String::from_utf8_lossy(&line);
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                let _ = lines.send(trimmed.to_string());
+            if filter != LineFilter::None && keep_filtered_line(&line, filter) {
+                raw.extend_from_slice(&line);
+                raw.push(b'\n');
             }
+            maybe_send_progress_line(&line, &lines);
         }
         String::from_utf8_lossy(&raw).into_owned()
     })
@@ -223,38 +284,43 @@ struct FsConfig {
     entries: HashMap<String, FsConfigEntry>,
 }
 
-fn normalize_rel_path(path: &str) -> String {
-    path.trim().trim_matches('/').to_string()
+fn normalize_rel_path_str(path: &str) -> &str {
+    path.trim().trim_matches('/')
 }
 
 impl FsConfig {
     fn parse(text: &str) -> Result<Self, String> {
-        let mut entries = HashMap::new();
+        let mut entries = HashMap::with_capacity(text.len() / 32);
         for (index, raw) in text.lines().enumerate() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() < 4 {
+            let mut parts = line.split_whitespace();
+            let (Some(path), Some(uid_s), Some(gid_s), Some(mode_s)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
                 return Err(format!("Bad fs_config line {}: {}", index + 1, raw));
-            }
-            let uid = parts[1]
+            };
+            let uid = uid_s
                 .parse::<u32>()
                 .map_err(|_| format!("Bad uid on fs_config line {}: {}", index + 1, raw))?;
-            let gid = parts[2]
+            let gid = gid_s
                 .parse::<u32>()
                 .map_err(|_| format!("Bad gid on fs_config line {}: {}", index + 1, raw))?;
-            let mode_text = parts[3].trim_start_matches("0o");
+            let mode_text = mode_s.trim_start_matches("0o");
             let mode = u32::from_str_radix(mode_text, 8)
                 .map_err(|_| format!("Bad mode on fs_config line {}: {}", index + 1, raw))?;
-            let capabilities = if parts.len() > 4 {
-                Some(parts[4..].join(" "))
-            } else {
-                None
-            };
+            let capabilities = parts.next().map(|first| {
+                let mut cap = String::from(first);
+                for rest in parts {
+                    cap.push(' ');
+                    cap.push_str(rest);
+                }
+                cap
+            });
             entries.insert(
-                normalize_rel_path(parts[0]),
+                normalize_rel_path_str(path).to_string(),
                 FsConfigEntry {
                     uid,
                     gid,
@@ -266,39 +332,65 @@ impl FsConfig {
         Ok(Self { entries })
     }
 
-    fn lookup(&self, rel: &str, info: &ImageInfo) -> Option<&FsConfigEntry> {
-        let rel_norm = normalize_rel_path(rel);
-        let mount = normalize_rel_path(&info.mount_point);
-        let name = normalize_rel_path(&info.name);
-        let mut keys: Vec<String> = Vec::new();
+    fn lookup_with_buf<'a>(
+        &'a self,
+        rel: &str,
+        mount: &str,
+        name: &str,
+        buf: &mut String,
+    ) -> Option<&'a FsConfigEntry> {
+        let rel_norm = normalize_rel_path_str(rel);
         if rel_norm.is_empty() {
             if !mount.is_empty() {
-                keys.push(mount.clone());
+                if let Some(entry) = self.entries.get(mount) {
+                    return Some(entry);
+                }
             }
             if !name.is_empty() && name != mount {
-                keys.push(name.clone());
+                if let Some(entry) = self.entries.get(name) {
+                    return Some(entry);
+                }
             }
-            keys.push(String::new());
-        } else {
-            if !mount.is_empty() {
-                keys.push(format!("{mount}/{rel_norm}"));
-            }
-            if !name.is_empty() && name != mount {
-                keys.push(format!("{name}/{rel_norm}"));
-            }
-            keys.push(rel_norm);
+            return self.entries.get("");
         }
-        for key in keys {
-            if let Some(entry) = self.entries.get(&key) {
+        if !mount.is_empty() {
+            buf.clear();
+            buf.push_str(mount);
+            buf.push('/');
+            buf.push_str(rel_norm);
+            if let Some(entry) = self.entries.get(buf.as_str()) {
                 return Some(entry);
             }
         }
-        None
+        if !name.is_empty() && name != mount {
+            buf.clear();
+            buf.push_str(name);
+            buf.push('/');
+            buf.push_str(rel_norm);
+            if let Some(entry) = self.entries.get(buf.as_str()) {
+                return Some(entry);
+            }
+        }
+        self.entries.get(rel_norm)
+    }
+
+    #[cfg(test)]
+    fn lookup(&self, rel: &str, info: &ImageInfo) -> Option<&FsConfigEntry> {
+        let mount = normalize_rel_path_str(&info.mount_point);
+        let name = normalize_rel_path_str(&info.name);
+        let mut buf = String::new();
+        self.lookup_with_buf(rel, mount, name, &mut buf)
     }
 }
 
-fn regex_literal(pattern: &str) -> Option<String> {
-    let mut out = String::new();
+fn regex_literal(pattern: &str) -> Option<Cow<'_, str>> {
+    if !pattern
+        .bytes()
+        .any(|b| matches!(b, b'\\' | b'.' | b'*' | b'+' | b'?' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'|' | b'^' | b'$'))
+    {
+        return Some(Cow::Borrowed(pattern));
+    }
+    let mut out = String::with_capacity(pattern.len());
     let mut chars = pattern.chars();
     while let Some(c) = chars.next() {
         if c == '\\' {
@@ -312,7 +404,7 @@ fn regex_literal(pattern: &str) -> Option<String> {
             out.push(c);
         }
     }
-    Some(out)
+    Some(Cow::Owned(out))
 }
 
 fn regex_prefix_len(pattern: &str) -> usize {
@@ -353,42 +445,51 @@ fn entry_kind(entry: &ProjectEntry) -> EntryKind {
     }
 }
 
-fn context_filter_matches(filter: Option<&str>, kind: Option<EntryKind>) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContextFilter {
+    Any,
+    File,
+    Dir,
+    Symlink,
+    Other,
+}
+
+fn context_filter_matches(filter: ContextFilter, kind: Option<EntryKind>) -> bool {
     let Some(kind) = kind else {
         return true;
     };
     match filter {
-        None => true,
-        Some("--") | Some("-f") => kind == EntryKind::File,
-        Some("-d") => kind == EntryKind::Dir,
-        Some("-l") => kind == EntryKind::Symlink,
-        Some("-p") | Some("-s") | Some("-b") | Some("-c") => kind == EntryKind::Other,
-        Some(_) => true,
+        ContextFilter::Any => true,
+        ContextFilter::File => kind == EntryKind::File,
+        ContextFilter::Dir => kind == EntryKind::Dir,
+        ContextFilter::Symlink => kind == EntryKind::Symlink,
+        ContextFilter::Other => kind == EntryKind::Other,
     }
 }
 
-fn context_filter(parts: &[&str]) -> Option<String> {
-    if parts.len() <= 2 {
-        return None;
+fn parse_context_filter(parts: &[&str]) -> ContextFilter {
+    if parts.len() != 3 {
+        return ContextFilter::Any;
     }
-    let middle = parts[1..parts.len() - 1].join(" ");
-    if middle.is_empty() {
-        None
-    } else {
-        Some(middle)
+    match parts[1] {
+        "--" | "-f" => ContextFilter::File,
+        "-d" => ContextFilter::Dir,
+        "-l" => ContextFilter::Symlink,
+        "-p" | "-s" | "-b" | "-c" => ContextFilter::Other,
+        _ => ContextFilter::Any,
     }
 }
 
 #[derive(Debug, Clone)]
 struct ContextMatch {
     context: String,
-    filter: Option<String>,
+    filter: ContextFilter,
 }
 
 #[derive(Debug, Clone)]
 struct ContextRule {
-    regex: Regex,
-    entry: ContextMatch,
+    context: String,
+    filter: ContextFilter,
     score: usize,
 }
 
@@ -396,20 +497,25 @@ struct ContextRule {
 struct FileContexts {
     exact: HashMap<String, Vec<ContextMatch>>,
     rules: Vec<ContextRule>,
+    rule_set: Option<RegexSet>,
+    fallback: Vec<Regex>,
     clean_text: String,
 }
 
 impl FileContexts {
     fn parse(text: &str) -> Self {
         let mut exact: HashMap<String, Vec<ContextMatch>> = HashMap::new();
-        let mut rules = Vec::new();
-        let mut clean_text = String::new();
+        let mut rules: Vec<ContextRule> = Vec::new();
+        let mut wrapped_patterns: Vec<String> = Vec::new();
+        let mut clean_text = String::with_capacity(text.len());
+        let mut parts: Vec<&str> = Vec::with_capacity(4);
         for raw in text.lines() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let parts: Vec<&str> = line.split_whitespace().collect();
+            parts.clear();
+            parts.extend(line.split_whitespace());
             if parts.len() < 2 {
                 continue;
             }
@@ -418,29 +524,65 @@ impl FileContexts {
             if context == "<<none>>" || !context.contains(':') {
                 continue;
             }
-            clean_text.push_str(&parts.join(" "));
+            for (i, part) in parts.iter().enumerate() {
+                if i > 0 {
+                    clean_text.push(' ');
+                }
+                clean_text.push_str(part);
+            }
             clean_text.push('\n');
-            let item = ContextMatch {
-                context: context.to_string(),
-                filter: context_filter(&parts),
-            };
+            let filter = parse_context_filter(&parts);
             if let Some(literal) = regex_literal(pattern) {
-                exact.entry(literal).or_default().push(item);
-            } else if let Ok(regex) = Regex::new(&format!("^(?:{pattern})$")) {
+                exact.entry(literal.into_owned()).or_default().push(ContextMatch {
+                    context: context.to_string(),
+                    filter,
+                });
+            } else {
+                wrapped_patterns.push(format!("^(?:{pattern})$"));
                 rules.push(ContextRule {
-                    regex,
-                    entry: item,
+                    context: context.to_string(),
+                    filter,
                     score: regex_prefix_len(pattern),
                 });
+            }
+        }
+        let mut rule_set = None;
+        let mut fallback = Vec::new();
+        if !wrapped_patterns.is_empty() {
+            match RegexSet::new(&wrapped_patterns) {
+                Ok(set) => rule_set = Some(set),
+                Err(_) => {
+                    let mut valid_patterns = Vec::with_capacity(wrapped_patterns.len());
+                    let mut valid_rules = Vec::with_capacity(rules.len());
+                    let mut valid_regexes = Vec::with_capacity(rules.len());
+                    for (pat, rule) in wrapped_patterns.into_iter().zip(rules.into_iter()) {
+                        if let Ok(re) = Regex::new(&pat) {
+                            valid_patterns.push(pat);
+                            valid_rules.push(rule);
+                            valid_regexes.push(re);
+                        }
+                    }
+                    rules = valid_rules;
+                    if !valid_patterns.is_empty() {
+                        if let Ok(set) = RegexSet::new(&valid_patterns) {
+                            rule_set = Some(set);
+                        } else {
+                            fallback = valid_regexes;
+                        }
+                    }
+                }
             }
         }
         Self {
             exact,
             rules,
+            rule_set,
+            fallback,
             clean_text,
         }
     }
 
+    #[cfg(test)]
     fn lookup(&self, target: &str) -> Option<&str> {
         self.lookup_kind(target, None)
     }
@@ -448,45 +590,68 @@ impl FileContexts {
     fn lookup_kind(&self, target: &str, kind: Option<EntryKind>) -> Option<&str> {
         if let Some(matches) = self.exact.get(target) {
             for item in matches.iter().rev() {
-                if context_filter_matches(item.filter.as_deref(), kind) {
+                if context_filter_matches(item.filter, kind) {
                     return Some(item.context.as_str());
                 }
             }
         }
         let mut best: Option<(usize, &str)> = None;
-        for rule in &self.rules {
-            if context_filter_matches(rule.entry.filter.as_deref(), kind)
-                && rule.regex.is_match(target)
-                && best.map_or(true, |(score, _)| rule.score >= score)
-            {
-                best = Some((rule.score, rule.entry.context.as_str()));
+        if let Some(set) = &self.rule_set {
+            for idx in set.matches(target) {
+                let rule = &self.rules[idx];
+                if context_filter_matches(rule.filter, kind)
+                    && best.map_or(true, |(score, _)| rule.score >= score)
+                {
+                    best = Some((rule.score, rule.context.as_str()));
+                }
+            }
+        } else if !self.fallback.is_empty() {
+            for (rule, re) in self.rules.iter().zip(&self.fallback) {
+                if context_filter_matches(rule.filter, kind)
+                    && re.is_match(target)
+                    && best.map_or(true, |(score, _)| rule.score >= score)
+                {
+                    best = Some((rule.score, rule.context.as_str()));
+                }
             }
         }
         best.map(|(_, context)| context)
     }
 }
 
-fn target_path(rel: &str, mount_point: &str) -> String {
+fn normalize_mount_point(mount_point: &str) -> String {
     let mount_raw = mount_point.trim().trim_end_matches('/');
-    let mount = if mount_raw.is_empty() || mount_raw == "/" {
+    if mount_raw.is_empty() || mount_raw == "/" {
         String::new()
     } else if mount_raw.starts_with('/') {
         mount_raw.to_string()
     } else {
         format!("/{mount_raw}")
-    };
-    let rel = rel.trim_matches('/');
-    if mount.is_empty() {
-        if rel.is_empty() {
-            "/".to_string()
-        } else {
-            format!("/{rel}")
-        }
-    } else if rel.is_empty() {
-        mount
-    } else {
-        format!("{mount}/{rel}")
     }
+}
+
+fn write_target_path(buf: &mut String, rel: &str, mount_norm: &str) {
+    buf.clear();
+    let rel = rel.trim_matches('/');
+    if mount_norm.is_empty() {
+        buf.push('/');
+        if !rel.is_empty() {
+            buf.push_str(rel);
+        }
+    } else {
+        buf.push_str(mount_norm);
+        if !rel.is_empty() {
+            buf.push('/');
+            buf.push_str(rel);
+        }
+    }
+}
+
+fn target_path(rel: &str, mount_point: &str) -> String {
+    let mount_norm = normalize_mount_point(mount_point);
+    let mut out = String::with_capacity(mount_norm.len() + 1 + rel.len());
+    write_target_path(&mut out, rel, &mount_norm);
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -610,7 +775,8 @@ fn collect_entries(project_dir: &Path) -> Result<Vec<ProjectEntry>, String> {
     if !meta.is_dir() {
         return Err(format!("Not a folder: {}", project_dir.display()));
     }
-    let mut out = vec![entry_from_meta("", project_dir, &meta)?];
+    let mut out = Vec::with_capacity(1024);
+    out.push(entry_from_meta("", project_dir, &meta)?);
     collect_entries_walk(project_dir, "", &mut out)?;
     Ok(out)
 }
@@ -620,13 +786,14 @@ fn collect_entries_walk(
     prefix: &str,
     out: &mut Vec<ProjectEntry>,
 ) -> Result<(), String> {
-    let mut children: Vec<fs::DirEntry> = fs::read_dir(dir)
-        .map_err(|e| format!("Cannot read {}: {e}", dir.display()))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("Cannot read {}: {e}", dir.display()))?;
-    children.sort_by_key(|entry| entry.file_name());
-    for child in children {
-        let name = child.file_name();
+    let read_dir = fs::read_dir(dir).map_err(|e| format!("Cannot read {}: {e}", dir.display()))?;
+    let mut children: Vec<(OsString, fs::DirEntry)> = Vec::new();
+    for item in read_dir {
+        let entry = item.map_err(|e| format!("Cannot read {}: {e}", dir.display()))?;
+        children.push((entry.file_name(), entry));
+    }
+    children.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    for (name, child) in children {
         let Some(name_str) = name.to_str() else {
             return Err(format!(
                 "Unsupported non-UTF-8 file name in {}",
@@ -639,10 +806,16 @@ fn collect_entries_walk(
         let rel = if prefix.is_empty() {
             name_str.to_string()
         } else {
-            format!("{prefix}/{name_str}")
+            let mut s = String::with_capacity(prefix.len() + 1 + name_str.len());
+            s.push_str(prefix);
+            s.push('/');
+            s.push_str(name_str);
+            s
         };
         let path = child.path();
-        let meta = fs::symlink_metadata(&path)
+        // DirEntry::metadata does not traverse symlinks on Unix or Windows.
+        let meta = child
+            .metadata()
             .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
         let entry = entry_from_meta(&rel, &path, &meta)?;
         let is_dir = entry.is_dir;
@@ -655,35 +828,71 @@ fn collect_entries_walk(
 }
 
 fn create_staging_tree(entries: &[ProjectEntry], stage: &Path) -> Result<(), String> {
-    if stage.exists() {
-        fs::remove_dir_all(stage).map_err(|e| format!("Cannot remove {}: {e}", stage.display()))?;
+    if let Err(err) = fs::create_dir(stage) {
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            fs::remove_dir_all(stage)
+                .map_err(|e| format!("Cannot remove {}: {e}", stage.display()))?;
+            fs::create_dir(stage)
+                .map_err(|e| format!("Cannot create {}: {e}", stage.display()))?;
+        } else {
+            fs::create_dir_all(stage)
+                .map_err(|e| format!("Cannot create {}: {e}", stage.display()))?;
+        }
     }
-    fs::create_dir_all(stage).map_err(|e| format!("Cannot create {}: {e}", stage.display()))?;
+    let mut dst = PathBuf::with_capacity(stage.as_os_str().len() + 128);
+    // `entries` is depth-first, so every parent directory is created before its children.
     for entry in entries.iter().skip(1) {
-        let dst = stage.join(&entry.rel);
+        dst.clear();
+        dst.push(stage);
+        dst.push(&entry.rel);
         if entry.is_dir {
-            fs::create_dir_all(&dst)
-                .map_err(|e| format!("Cannot create {}: {e}", dst.display()))?;
+            if let Err(err) = fs::create_dir(&dst) {
+                if err.kind() != std::io::ErrorKind::AlreadyExists {
+                    fs::create_dir_all(&dst)
+                        .map_err(|e| format!("Cannot create {}: {e}", dst.display()))?;
+                }
+            }
         } else if entry.is_symlink {
             let target = entry
                 .link_target
                 .as_deref()
                 .ok_or_else(|| format!("Missing symlink target for {}", entry.src.display()))?;
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
-            }
             #[cfg(unix)]
-            std::os::unix::fs::symlink(target, &dst)
-                .map_err(|e| format!("Cannot create symlink {}: {e}", dst.display()))?;
+            {
+                if let Err(err) = std::os::unix::fs::symlink(target, &dst) {
+                    if err.kind() == std::io::ErrorKind::NotFound {
+                        if let Some(parent) = dst.parent() {
+                            fs::create_dir_all(parent)
+                                .map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
+                        }
+                        std::os::unix::fs::symlink(target, &dst)
+                            .map_err(|e| format!("Cannot create symlink {}: {e}", dst.display()))?;
+                    } else {
+                        return Err(format!("Cannot create symlink {}: {err}", dst.display()));
+                    }
+                }
+            }
             #[cfg(windows)]
             {
-                let result = if entry.src.is_dir() {
-                    std::os::windows::fs::symlink_dir(target, &dst)
-                } else {
-                    std::os::windows::fs::symlink_file(target, &dst)
+                let create_link = || {
+                    if entry.src.is_dir() {
+                        std::os::windows::fs::symlink_dir(target, &dst)
+                    } else {
+                        std::os::windows::fs::symlink_file(target, &dst)
+                    }
                 };
-                result.map_err(|e| format!("Cannot create symlink {}: {e}", dst.display()))?;
+                if let Err(err) = create_link() {
+                    if err.kind() == std::io::ErrorKind::NotFound {
+                        if let Some(parent) = dst.parent() {
+                            fs::create_dir_all(parent)
+                                .map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
+                        }
+                        create_link()
+                            .map_err(|e| format!("Cannot create symlink {}: {e}", dst.display()))?;
+                    } else {
+                        return Err(format!("Cannot create symlink {}: {err}", dst.display()));
+                    }
+                }
             }
             #[cfg(not(any(unix, windows)))]
             {
@@ -691,13 +900,22 @@ fn create_staging_tree(entries: &[ProjectEntry], stage: &Path) -> Result<(), Str
                 return Err("Symlinks are not supported on this platform".to_string());
             }
         } else if entry.file_type_mode == S_IFREG {
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
-            }
-            if fs::hard_link(&entry.src, &dst).is_err() {
-                fs::copy(&entry.src, &dst)
-                    .map_err(|e| format!("Cannot copy {}: {e}", entry.src.display()))?;
+            match fs::hard_link(&entry.src, &dst) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    if let Some(parent) = dst.parent() {
+                        fs::create_dir_all(parent)
+                            .map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
+                    }
+                    if fs::hard_link(&entry.src, &dst).is_err() {
+                        fs::copy(&entry.src, &dst)
+                            .map_err(|e| format!("Cannot copy {}: {e}", entry.src.display()))?;
+                    }
+                }
+                Err(_) => {
+                    fs::copy(&entry.src, &dst)
+                        .map_err(|e| format!("Cannot copy {}: {e}", entry.src.display()))?;
+                }
             }
         } else if entry.file_type_mode == S_IFIFO {
             #[cfg(unix)]
@@ -777,6 +995,7 @@ fn replace_output(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
 fn filter_debugfs_stdout(text: &str) -> String {
     text.lines()
         .filter(|line| !line.starts_with("debugfs: "))
@@ -784,6 +1003,7 @@ fn filter_debugfs_stdout(text: &str) -> String {
         .join("\n")
 }
 
+#[cfg(test)]
 fn filter_debugfs_stderr(text: &str) -> String {
     text.lines()
         .filter(|line| !(line.starts_with("debugfs ") && line.contains('(')))
@@ -850,20 +1070,201 @@ fn command_output(program: &Path, args: &[&str]) -> String {
     }
 }
 
-type InputWriter = Box<dyn FnOnce(&mut dyn Write) -> Result<(), String> + Send + 'static>;
+type NoInput = fn(&mut dyn Write) -> Result<(), String>;
+const NO_INPUT: Option<NoInput> = None;
+
+#[derive(Debug, Clone, Copy)]
+struct Ext4InodeInfo {
+    ino: u64,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+}
+
+fn parse_ls_p_line(line: &str) -> Option<(&str, Ext4InodeInfo)> {
+    let inner = line.strip_prefix('/')?.strip_suffix('/')?;
+    let mut parts = inner.splitn(5, '/');
+    let ino: u64 = parts.next()?.parse().ok()?;
+    let mode: u32 = u32::from_str_radix(parts.next()?, 8).ok()?;
+    let uid: u32 = parts.next()?.parse().ok()?;
+    let gid: u32 = parts.next()?.parse().ok()?;
+    let rest = parts.next()?;
+    let (name, _size) = rest.rsplit_once('/')?;
+    Some((
+        name,
+        Ext4InodeInfo {
+            ino,
+            mode,
+            uid,
+            gid,
+        },
+    ))
+}
+
+fn collect_ext4_inodes(
+    debugfs: &Path,
+    image: &Path,
+    entries: &[ProjectEntry],
+    ls_script_path: &Path,
+    cwd: &Path,
+    fake_time: &[(String, String)],
+) -> HashMap<String, Ext4InodeInfo> {
+    let mut inodes = HashMap::with_capacity(entries.len());
+    let mut child_dirs: HashSet<&str> = HashSet::new();
+    for entry in entries.iter().skip(1) {
+        if entry.is_dir {
+            child_dirs.insert(entry.rel.as_str());
+        }
+    }
+    let mut queue: Vec<(u64, &str)> = vec![(2, "")];
+    let mut dir_by_ino: HashMap<u64, &str> = HashMap::new();
+    while !queue.is_empty() {
+        let Ok(file) = fs::File::create(ls_script_path) else {
+            break;
+        };
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        dir_by_ino.clear();
+        let mut ok = true;
+        for &(ino, dir_rel) in &queue {
+            dir_by_ino.insert(ino, dir_rel);
+            if writeln!(writer, "ls -p <{ino}>").is_err() {
+                ok = false;
+                break;
+            }
+        }
+        if !ok || writer.flush().is_err() {
+            break;
+        }
+        drop(writer);
+        let mut cmd = Command::new(debugfs);
+        cmd.arg("-f")
+            .arg(ls_script_path)
+            .arg(image)
+            .current_dir(cwd)
+            .stdin(Stdio::null());
+        for (k, v) in fake_time {
+            cmd.env(k, v);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let Ok(out) = cmd.output() else {
+            break;
+        };
+        if !out.status.success() {
+            break;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let mut next_queue: Vec<(u64, &str)> = Vec::new();
+        let mut cur_dir: Option<&str> = None;
+        for raw_line in stdout.lines() {
+            let line = raw_line.trim_end_matches('\r');
+            if let Some(rest) = line.strip_prefix("debugfs: ls -p <") {
+                if let Some(ino_str) = rest.strip_suffix('>') {
+                    cur_dir = ino_str
+                        .parse::<u64>()
+                        .ok()
+                        .and_then(|n| dir_by_ino.get(&n).copied());
+                }
+                continue;
+            }
+            let Some(dir_rel) = cur_dir else {
+                continue;
+            };
+            let Some((name, info)) = parse_ls_p_line(line) else {
+                continue;
+            };
+            if name == "." {
+                if dir_rel.is_empty() {
+                    inodes.insert(String::new(), info);
+                }
+                continue;
+            }
+            if name == ".." || (dir_rel.is_empty() && name == "lost+found") {
+                continue;
+            }
+            let child_rel = if dir_rel.is_empty() {
+                name.to_string()
+            } else {
+                let mut s = String::with_capacity(dir_rel.len() + 1 + name.len());
+                s.push_str(dir_rel);
+                s.push('/');
+                s.push_str(name);
+                s
+            };
+            if (info.mode & S_IFMT) == S_IFDIR {
+                if let Some(&borrowed_rel) = child_dirs.get(child_rel.as_str()) {
+                    next_queue.push((info.ino, borrowed_rel));
+                }
+            }
+            inodes.insert(child_rel, info);
+        }
+        queue = next_queue;
+    }
+    inodes
+}
+
+fn decimal_digits(mut n: usize) -> usize {
+    let mut digits = 1;
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+fn push_usize_decimal(out: &mut Vec<u8>, mut value: usize) {
+    if value == 0 {
+        out.push(b'0');
+        return;
+    }
+    let mut tmp = [0u8; 20];
+    let mut i = tmp.len();
+    while value > 0 {
+        i -= 1;
+        tmp[i] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    out.extend_from_slice(&tmp[i..]);
+}
 
 fn pax_record(out: &mut Vec<u8>, key: &str, value: &str) {
     let rest_len = 1 + key.len() + 1 + value.len() + 1;
     let mut len = rest_len + 1;
     loop {
-        let digits = len.to_string().len();
-        let total = digits + rest_len;
+        let total = decimal_digits(len) + rest_len;
         if total == len {
             break;
         }
         len = total;
     }
-    out.extend_from_slice(format!("{len} {key}={value}\n").as_bytes());
+    out.reserve(len);
+    push_usize_decimal(out, len);
+    out.push(b' ');
+    out.extend_from_slice(key.as_bytes());
+    out.push(b'=');
+    out.extend_from_slice(value.as_bytes());
+    out.push(b'\n');
+}
+
+fn write_octal_padded(dst: &mut [u8], mut value: u64) {
+    for slot in dst.iter_mut().rev() {
+        *slot = b'0' + (value & 7) as u8;
+        value >>= 3;
+    }
+}
+
+fn utf8_prefix_within(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 fn tar_number(field: &mut [u8], value: u64) -> Result<(), String> {
@@ -877,8 +1278,7 @@ fn tar_number(field: &mut [u8], value: u64) -> Result<(), String> {
         (1u64 << (3 * (width - 1))) - 1
     };
     if value <= max_octal {
-        let text = format!("{:0w$o}", value, w = width - 1);
-        field[..width - 1].copy_from_slice(text.as_bytes());
+        write_octal_padded(&mut field[..width - 1], value);
         field[width - 1] = 0;
         Ok(())
     } else if width >= 8 {
@@ -922,8 +1322,7 @@ fn write_tar_header<W: Write + ?Sized>(
     header[257..263].copy_from_slice(b"ustar\0");
     header[263..265].copy_from_slice(b"00");
     let checksum: u32 = header.iter().map(|&b| b as u32).sum();
-    let checksum_text = format!("{:06o}", checksum);
-    header[148..154].copy_from_slice(checksum_text.as_bytes());
+    write_octal_padded(&mut header[148..154], checksum as u64);
     header[154] = 0;
     header[155] = b' ';
     writer
@@ -932,11 +1331,11 @@ fn write_tar_header<W: Write + ?Sized>(
 }
 
 fn tar_pad<W: Write + ?Sized>(writer: &mut W, size: u64) -> Result<(), String> {
+    const ZEROS: [u8; 512] = [0u8; 512];
     let rem = (size % 512) as usize;
     if rem != 0 {
-        let zeros = [0u8; 512];
         writer
-            .write_all(&zeros[..512 - rem])
+            .write_all(&ZEROS[..512 - rem])
             .map_err(|e| format!("Cannot write tar padding: {e}"))?;
     }
     Ok(())
@@ -950,14 +1349,22 @@ fn write_erofs_tar<W: Write + ?Sized>(
     info: &ImageInfo,
     timestamp: u64,
 ) -> Result<(), String> {
-    let mut hardlinks: HashMap<(u64, u64), String> = HashMap::new();
+    let mount_key = normalize_rel_path_str(&info.mount_point);
+    let name_key = normalize_rel_path_str(&info.name);
+    let mount_norm = normalize_mount_point(&info.mount_point);
+    let mut hardlinks: HashMap<(u64, u64), &str> = HashMap::new();
+    let mut pax: Vec<u8> = Vec::with_capacity(256);
+    let mut lookup_buf = String::with_capacity(256);
+    let mut target_buf = String::with_capacity(256);
+    let mut io_buf = vec![0u8; 256 * 1024];
+
     for entry in entries {
         let name = if entry.rel.is_empty() {
-            ".".to_string()
+            "."
         } else {
-            entry.rel.clone()
+            entry.rel.as_str()
         };
-        let cfg = perms.lookup(&entry.rel, info);
+        let cfg = perms.lookup_with_buf(&entry.rel, mount_key, name_key, &mut lookup_buf);
         let uid = cfg.map(|item| item.uid).unwrap_or(0) as u64;
         let gid = cfg.map(|item| item.gid).unwrap_or(0) as u64;
         let perm = cfg.map(|item| item.mode).unwrap_or(entry.perm_mode) & 0o7777;
@@ -969,17 +1376,17 @@ fn write_erofs_tar<W: Write + ?Sized>(
             _ => return Err(format!("Unsupported special file: {}", entry.src.display())),
         };
         let mut size = if typeflag == b'0' { entry.size } else { 0 };
-        let mut linkname = entry.link_target.clone();
+        let mut linkname: Option<&str> = entry.link_target.as_deref();
         let mut is_hardlink = false;
         if typeflag == b'0' && entry.nlink > 1 && entry.ino != 0 {
             let key = (entry.dev, entry.ino);
-            if let Some(first) = hardlinks.get(&key) {
+            if let Some(&first) = hardlinks.get(&key) {
                 typeflag = b'1';
-                linkname = Some(first.clone());
+                linkname = Some(first);
                 size = 0;
                 is_hardlink = true;
             } else {
-                hardlinks.insert(key, name.clone());
+                hardlinks.insert(key, name);
             }
         }
         if typeflag == b'6' {
@@ -992,24 +1399,26 @@ fn write_erofs_tar<W: Write + ?Sized>(
             ));
         }
 
-        let mut pax = Vec::new();
-        let mut ustar_name = name.clone();
-        if name.as_bytes().len() > 100 {
-            pax_record(&mut pax, "path", &name);
-            ustar_name = String::from_utf8_lossy(&name.as_bytes()[..100]).into_owned();
-        }
-        let mut ustar_link = linkname.clone().unwrap_or_default();
-        if let Some(link) = &linkname {
-            if link.as_bytes().len() > 100 {
+        pax.clear();
+        let ustar_name = if name.len() > 100 {
+            pax_record(&mut pax, "path", name);
+            utf8_prefix_within(name, 100)
+        } else {
+            name
+        };
+        let ustar_link = if let Some(link) = linkname {
+            if link.len() > 100 {
                 pax_record(&mut pax, "linkpath", link);
-                ustar_link = String::from_utf8_lossy(&link.as_bytes()[..100]).into_owned();
+                utf8_prefix_within(link, 100)
+            } else {
+                link
             }
-        }
+        } else {
+            ""
+        };
         if !is_hardlink {
-            if let Some(context) = contexts.lookup_kind(
-                &target_path(&entry.rel, &info.mount_point),
-                Some(entry_kind(entry)),
-            ) {
+            write_target_path(&mut target_buf, &entry.rel, &mount_norm);
+            if let Some(context) = contexts.lookup_kind(&target_buf, Some(entry_kind(entry))) {
                 if !context.is_empty() {
                     pax_record(&mut pax, "SCHILY.xattr.security.selinux", context);
                 }
@@ -1034,24 +1443,23 @@ fn write_erofs_tar<W: Write + ?Sized>(
         }
         write_tar_header(
             writer,
-            &ustar_name,
+            ustar_name,
             typeflag,
             perm,
             uid,
             gid,
             size,
             timestamp,
-            &ustar_link,
+            ustar_link,
         )?;
         if typeflag == b'0' && size > 0 {
             let mut file = fs::File::open(&entry.src)
                 .map_err(|e| format!("Cannot open {}: {e}", entry.src.display()))?;
             let mut remaining = size;
-            let mut buf = [0u8; 64 * 1024];
             while remaining > 0 {
-                let want = remaining.min(buf.len() as u64) as usize;
+                let want = remaining.min(io_buf.len() as u64) as usize;
                 let n = file
-                    .read(&mut buf[..want])
+                    .read(&mut io_buf[..want])
                     .map_err(|e| format!("Cannot read {}: {e}", entry.src.display()))?;
                 if n == 0 {
                     return Err(format!(
@@ -1060,16 +1468,16 @@ fn write_erofs_tar<W: Write + ?Sized>(
                     ));
                 }
                 writer
-                    .write_all(&buf[..n])
+                    .write_all(&io_buf[..n])
                     .map_err(|e| format!("Cannot write tar data: {e}"))?;
                 remaining -= n as u64;
             }
             tar_pad(writer, size)?;
         }
     }
-    let zeros = [0u8; 1024];
+    const END_ZEROS: [u8; 1024] = [0u8; 1024];
     writer
-        .write_all(&zeros)
+        .write_all(&END_ZEROS)
         .map_err(|e| format!("Cannot finish tar stream: {e}"))?;
     writer
         .flush()
@@ -1126,7 +1534,7 @@ impl Kitchen {
                 self.bin_dir.display()
             ));
         }
-        self.run_program_full(&program, &exe_name(bin), args, cwd, progress, &[], None)
+        self.run_program_full(&program, &exe_name(bin), args, cwd, progress, &[], NO_INPUT)
     }
 
     /// Find a system tool in the bundled tools folder or on PATH.
@@ -1153,8 +1561,9 @@ impl Kitchen {
     }
 
     /// Run an external program, capture its output, optionally feed stdin and
-    /// extra environment variables. Returns (success, log).
-    fn run_program_full(
+    /// extra environment variables. Uses scoped threads so callers never need
+    /// to clone large inputs. Returns (success, log).
+    fn run_program_full<F>(
         &self,
         program: &Path,
         display: &str,
@@ -1162,8 +1571,11 @@ impl Kitchen {
         cwd: &Path,
         progress: Option<ProgressFn<'_>>,
         envs: &[(String, String)],
-        input: Option<InputWriter>,
-    ) -> Result<(bool, String), String> {
+        input: Option<F>,
+    ) -> Result<(bool, String), String>
+    where
+        F: FnOnce(&mut dyn Write) -> Result<(), String> + Send,
+    {
         if !program.is_file() {
             return Err(format!("Missing tool: {}", program.display()));
         }
@@ -1188,55 +1600,84 @@ impl Kitchen {
             .spawn()
             .map_err(|e| format!("Cannot run {}: {e}", program.display()))?;
 
-        let writer_handle = if let Some(write_input) = input {
-            let mut stdin = child
-                .stdin
-                .take()
-                .ok_or_else(|| format!("Cannot open stdin for {display}"))?;
-            Some(std::thread::spawn(move || -> Result<(), String> {
-                let result = write_input(&mut stdin);
-                let _ = stdin.flush();
-                result
-            }))
+        let stdin_pipe = if input.is_some() {
+            Some(
+                child
+                    .stdin
+                    .take()
+                    .ok_or_else(|| format!("Cannot open stdin for {display}"))?,
+            )
         } else {
             None
         };
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let quiet_debugfs = display == "debugfs";
+        let stdout_filter = if quiet_debugfs {
+            LineFilter::DebugfsStdout
+        } else {
+            LineFilter::None
+        };
+        let stderr_filter = if quiet_debugfs {
+            LineFilter::DebugfsStderr
+        } else {
+            LineFilter::None
+        };
 
-        let (tx, rx) = std::sync::mpsc::channel::<String>();
-        let stdout_handle = spawn_reader(child.stdout.take(), tx.clone());
-        let stderr_handle = spawn_reader(child.stderr.take(), tx);
-        for line in rx {
-            if let Some(update) = parse_progress_line(&line) {
-                if let Some(cb) = progress {
-                    cb(update);
+        let (stdout, stderr, writer_result) = std::thread::scope(|scope| {
+            let writer_handle = match (input, stdin_pipe) {
+                (Some(write_input), Some(mut stdin)) => {
+                    Some(scope.spawn(move || -> Result<(), String> {
+                        let result = write_input(&mut stdin);
+                        let _ = stdin.flush();
+                        result
+                    }))
                 }
-            }
-        }
-        let stdout = stdout_handle.join().unwrap_or_default();
-        let stderr = stderr_handle.join().unwrap_or_default();
+                _ => None,
+            };
+
+            let (stdout_handle, stderr_handle) = if let Some(cb) = progress {
+                let (tx, rx) = std::sync::mpsc::channel::<String>();
+                let out_h = spawn_reader(stdout_pipe, Some(tx.clone()), stdout_filter);
+                let err_h = spawn_reader(stderr_pipe, Some(tx), stderr_filter);
+                let mut last_emit: Option<Instant> = None;
+                let mut last_stage = String::new();
+                for line in rx {
+                    if let Some(update) = parse_progress_line(&line) {
+                        let now = Instant::now();
+                        let stage_changed = update.stage != last_stage;
+                        let edge = update.percent == Some(0.0) || update.percent == Some(100.0);
+                        let due = last_emit
+                            .map_or(true, |prev| now.duration_since(prev) >= Duration::from_millis(40));
+                        if stage_changed || edge || due {
+                            last_stage.clone_from(&update.stage);
+                            last_emit = Some(now);
+                            cb(update);
+                        }
+                    }
+                }
+                (out_h, err_h)
+            } else {
+                (
+                    spawn_reader(stdout_pipe, None, stdout_filter),
+                    spawn_reader(stderr_pipe, None, stderr_filter),
+                )
+            };
+
+            let stdout = stdout_handle.join().unwrap_or_default();
+            let stderr = stderr_handle.join().unwrap_or_default();
+            let writer_result = writer_handle.map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err(format!("Input writer failed for {display}")))
+            });
+            (stdout, stderr, writer_result)
+        });
+
         let status = child
             .wait()
             .map_err(|e| format!("Cannot wait for {}: {e}", program.display()))?;
-        let writer_result = match writer_handle {
-            Some(handle) => Some(
-                handle
-                    .join()
-                    .map_err(|_| format!("Input writer failed for {display}"))?,
-            ),
-            None => None,
-        };
 
-        let quiet_debugfs = display == "debugfs";
-        let stdout = if quiet_debugfs {
-            filter_debugfs_stdout(&stdout)
-        } else {
-            stdout
-        };
-        let stderr = if quiet_debugfs {
-            filter_debugfs_stderr(&stderr)
-        } else {
-            stderr
-        };
         let shown_args: Vec<String> = args
             .iter()
             .map(|a| {
@@ -1279,6 +1720,7 @@ impl Kitchen {
         let image_size = ext4_size(entries_allocated_size(entries));
         let inode_count = (entries.len() as u64).saturating_add(1024).max(4096);
         let stage = temp_sibling(project_dir, "stage");
+        let ls_script_path = temp_sibling(project_dir, "debugfs-ls");
         let script_path = temp_sibling(project_dir, "debugfs");
         let result = (|| -> Result<String, String> {
             create_staging_tree(entries, &stage)?;
@@ -1320,45 +1762,86 @@ impl Kitchen {
                 project_dir,
                 progress,
                 &fake_time,
-                None,
+                NO_INPUT,
             )?;
             if !ok {
                 return Err(format!("mkfs.ext4 failed. See log.\n{log1}"));
             }
 
-            let mut script = String::new();
+            // Resolve ext4 inode numbers in batches so debugfs updates inodes
+            // directly (<ino>) instead of re-walking full paths 5x per file.
+            let inodes =
+                collect_ext4_inodes(&debugfs, pack_out, entries, &ls_script_path, project_dir, &fake_time);
+            let mount_key = normalize_rel_path_str(&info.mount_point);
+            let name_key = normalize_rel_path_str(&info.name);
+            let mount_norm = normalize_mount_point(&info.mount_point);
+            let mut lookup_buf = String::with_capacity(256);
+            let mut target_buf = String::with_capacity(256);
+            let mut dbg_path_buf = String::with_capacity(256);
+
+            let script_file = fs::File::create(&script_path)
+                .map_err(|e| format!("Cannot create {}: {e}", script_path.display()))?;
+            let mut writer = BufWriter::with_capacity(256 * 1024, script_file);
             for entry in entries {
-                let cfg = perms.lookup(&entry.rel, info);
+                let cfg = perms.lookup_with_buf(&entry.rel, mount_key, name_key, &mut lookup_buf);
                 let uid = cfg.map(|item| item.uid).unwrap_or(0);
                 let gid = cfg.map(|item| item.gid).unwrap_or(0);
                 let perm = cfg.map(|item| item.mode).unwrap_or(entry.perm_mode) & 0o7777;
                 let full_mode = entry.file_type_mode | perm;
-                let dbg_path = if entry.rel.is_empty() {
-                    "/".to_string()
+                write_target_path(&mut target_buf, &entry.rel, &mount_norm);
+                let context = contexts
+                    .lookup_kind(&target_buf, Some(entry_kind(entry)))
+                    .filter(|c| !c.is_empty());
+                if let Some(ctx) = context {
+                    if ctx.chars().any(|c| c.is_control()) {
+                        return Err(format!(
+                            "SELinux context contains control characters: {ctx:?}"
+                        ));
+                    }
+                }
+
+                if let Some(ino_info) = inodes.get(entry.rel.as_str()) {
+                    let ino = ino_info.ino;
+                    if ino_info.uid != uid {
+                        writeln!(writer, "sif <{ino}> uid {uid}")
+                            .map_err(|e| format!("Cannot write {}: {e}", script_path.display()))?;
+                    }
+                    if ino_info.gid != gid {
+                        writeln!(writer, "sif <{ino}> gid {gid}")
+                            .map_err(|e| format!("Cannot write {}: {e}", script_path.display()))?;
+                    }
+                    if ino_info.mode != full_mode {
+                        writeln!(writer, "sif <{ino}> mode 0{full_mode:o}")
+                            .map_err(|e| format!("Cannot write {}: {e}", script_path.display()))?;
+                    }
+                    writeln!(writer, "sif <{ino}> mtime {timestamp}")
+                        .map_err(|e| format!("Cannot write {}: {e}", script_path.display()))?;
+                    if let Some(ctx) = context {
+                        writeln!(writer, "ea_set <{ino}> security.selinux {ctx}")
+                            .map_err(|e| format!("Cannot write {}: {e}", script_path.display()))?;
+                    }
                 } else {
-                    format!("/{}", entry.rel)
-                };
-                let quoted = debugfs_path(&dbg_path)?;
-                script.push_str(&format!("sif {quoted} uid {uid}\n"));
-                script.push_str(&format!("sif {quoted} gid {gid}\n"));
-                script.push_str(&format!("sif {quoted} mode 0{full_mode:o}\n"));
-                script.push_str(&format!("sif {quoted} mtime {timestamp}\n"));
-                if let Some(context) = contexts.lookup_kind(
-                    &target_path(&entry.rel, &info.mount_point),
-                    Some(entry_kind(entry)),
-                ) {
-                    if !context.is_empty() {
-                        if context.chars().any(|c| c.is_control()) {
-                            return Err(format!(
-                                "SELinux context contains control characters: {context:?}"
-                            ));
-                        }
-                        script.push_str(&format!("ea_set {quoted} security.selinux {context}\n"));
+                    dbg_path_buf.clear();
+                    dbg_path_buf.push('/');
+                    if !entry.rel.is_empty() {
+                        dbg_path_buf.push_str(&entry.rel);
+                    }
+                    let quoted = debugfs_path(&dbg_path_buf)?;
+                    writeln!(writer, "sif {quoted} uid {uid}")
+                        .and_then(|_| writeln!(writer, "sif {quoted} gid {gid}"))
+                        .and_then(|_| writeln!(writer, "sif {quoted} mode 0{full_mode:o}"))
+                        .and_then(|_| writeln!(writer, "sif {quoted} mtime {timestamp}"))
+                        .map_err(|e| format!("Cannot write {}: {e}", script_path.display()))?;
+                    if let Some(ctx) = context {
+                        writeln!(writer, "ea_set {quoted} security.selinux {ctx}")
+                            .map_err(|e| format!("Cannot write {}: {e}", script_path.display()))?;
                     }
                 }
             }
-            fs::write(&script_path, script)
-                .map_err(|e| format!("Cannot write {}: {e}", script_path.display()))?;
+            writer
+                .flush()
+                .map_err(|e| format!("Cannot flush {}: {e}", script_path.display()))?;
+            drop(writer);
             let args = vec![
                 "-w".to_string(),
                 "-f".to_string(),
@@ -1372,7 +1855,7 @@ impl Kitchen {
                 project_dir,
                 progress,
                 &fake_time,
-                None,
+                NO_INPUT,
             )?;
             let body = log2.lines().skip(1).collect::<Vec<_>>().join("\n");
             if !ok || !body.trim().is_empty() || !pack_out.is_file() {
@@ -1381,6 +1864,7 @@ impl Kitchen {
             Ok(format!("{log1}{log2}"))
         })();
         let _ = fs::remove_dir_all(&stage);
+        let _ = fs::remove_file(&ls_script_path);
         let _ = fs::remove_file(&script_path);
         result
     }
@@ -1411,11 +1895,18 @@ impl Kitchen {
                 "Missing tool: sload_f2fs or sload.f2fs. Install android-tools or f2fs-tools.",
             )?;
 
-            let mut fs_config_text = String::new();
+            let mount_key = normalize_rel_path_str(&info.mount_point);
+            let name_key = normalize_rel_path_str(&info.name);
+            let mount_norm = normalize_mount_point(&info.mount_point);
+            let mut lookup_buf = String::with_capacity(256);
+            let mut target_buf = String::with_capacity(256);
+            let fs_config_file = fs::File::create(&fs_config_path)
+                .map_err(|e| format!("Cannot create {}: {e}", fs_config_path.display()))?;
+            let mut writer = BufWriter::with_capacity(256 * 1024, fs_config_file);
             let mut root_uid = 0u32;
             let mut root_gid = 0u32;
             for entry in entries {
-                let cfg = perms.lookup(&entry.rel, info);
+                let cfg = perms.lookup_with_buf(&entry.rel, mount_key, name_key, &mut lookup_buf);
                 let uid = cfg.map(|item| item.uid).unwrap_or(0);
                 let gid = cfg.map(|item| item.gid).unwrap_or(0);
                 let perm = cfg.map(|item| item.mode).unwrap_or(entry.perm_mode) & 0o7777;
@@ -1423,23 +1914,26 @@ impl Kitchen {
                     root_uid = uid;
                     root_gid = gid;
                 }
-                let target = target_path(&entry.rel, &info.mount_point);
+                write_target_path(&mut target_buf, &entry.rel, &mount_norm);
                 let path_field = if entry.rel.is_empty() {
-                    "/".to_string()
+                    "/"
                 } else {
-                    target.trim_start_matches('/').to_string()
+                    target_buf.trim_start_matches('/')
                 };
-                fs_config_text.push_str(&format!("{path_field} {uid} {gid} {perm:04o}"));
-                if let Some(cap) = cfg.and_then(|item| item.capabilities.as_deref()) {
-                    if !cap.is_empty() {
-                        fs_config_text.push(' ');
-                        fs_config_text.push_str(cap);
-                    }
+                if let Some(cap) = cfg
+                    .and_then(|item| item.capabilities.as_deref())
+                    .filter(|c| !c.is_empty())
+                {
+                    writeln!(writer, "{path_field} {uid} {gid} {perm:04o} {cap}")
+                } else {
+                    writeln!(writer, "{path_field} {uid} {gid} {perm:04o}")
                 }
-                fs_config_text.push('\n');
-            }
-            fs::write(&fs_config_path, fs_config_text)
                 .map_err(|e| format!("Cannot write {}: {e}", fs_config_path.display()))?;
+            }
+            writer
+                .flush()
+                .map_err(|e| format!("Cannot flush {}: {e}", fs_config_path.display()))?;
+            drop(writer);
             let has_contexts = !contexts.clean_text.trim().is_empty();
             if has_contexts {
                 fs::write(&contexts_path, &contexts.clean_text)
@@ -1470,8 +1964,15 @@ impl Kitchen {
                 pack_out.to_string_lossy().into_owned(),
             ];
             emit_progress(progress, "pack", "f2fs image packing", None, None, None);
-            let (ok, log1) =
-                self.run_program_full(&mkfs, "mkfs.f2fs", &args, project_dir, progress, &[], None)?;
+            let (ok, log1) = self.run_program_full(
+                &mkfs,
+                "mkfs.f2fs",
+                &args,
+                project_dir,
+                progress,
+                &[],
+                NO_INPUT,
+            )?;
             if !ok {
                 return Err(format!("mkfs.f2fs failed. See log.\n{log1}"));
             }
@@ -1504,7 +2005,7 @@ impl Kitchen {
                 project_dir,
                 progress,
                 &[],
-                None,
+                NO_INPUT,
             )?;
             let fs_config_applied = entries.len() <= 1 || sload_loaded_fs_config(&log2);
             if !ok || tool_reported_error(&log2) || !fs_config_applied || !pack_out.is_file() {
@@ -1550,7 +2051,7 @@ impl Kitchen {
             compress.to_string()
         };
         let mount_point = target_path("", &info.mount_point);
-        let args = vec![
+        let mut args = vec![
             "--tar=f".to_string(),
             "--quiet".to_string(),
             "-z".to_string(),
@@ -1561,22 +2062,19 @@ impl Kitchen {
             timestamp.to_string(),
             "--mount-point".to_string(),
             mount_point,
-            pack_out.to_string_lossy().into_owned(),
         ];
-        let tar_entries = entries.to_vec();
-        let tar_perms = perms.clone();
-        let tar_contexts = contexts.clone();
-        let tar_info = info.clone();
-        let writer: InputWriter = Box::new(move |stdin| {
-            write_erofs_tar(
-                stdin,
-                &tar_entries,
-                &tar_perms,
-                &tar_contexts,
-                &tar_info,
-                timestamp,
-            )
-        });
+        if help.contains("--workers") {
+            if let Ok(cpus) = std::thread::available_parallelism() {
+                if cpus.get() > 8 {
+                    args.push(format!("--workers={}", cpus.get()));
+                }
+            }
+        }
+        args.push(pack_out.to_string_lossy().into_owned());
+        let writer = |stdin: &mut dyn Write| {
+            let mut buf_writer = BufWriter::with_capacity(256 * 1024, stdin);
+            write_erofs_tar(&mut buf_writer, entries, perms, contexts, info, timestamp)
+        };
         emit_progress(progress, "pack", "erofs image packing", None, None, None);
         let (ok, log) = self.run_program_full(
             &mkfs,
@@ -1663,7 +2161,7 @@ impl Kitchen {
             dirs: vec![final_dir.clone()],
             active: true,
         };
-        let head = read_head(image, 4096)?;
+        let head = read_head(image, 8)?;
         let mut log = String::new();
 
         let info = if is_boot_image(&head) {
@@ -1706,7 +2204,7 @@ impl Kitchen {
                 tmp.to_string_lossy().into_owned(),
                 "--clean".to_string(),
                 "-l".to_string(),
-                "2".to_string(),
+                "1".to_string(),
             ];
             emit_progress(
                 progress,
@@ -2030,7 +2528,7 @@ impl Kitchen {
             let _ = fs::remove_dir_all(&dir);
             return Err(err);
         }
-        Ok(project_summary(&dir, meta))
+        Ok(project_summary(&dir, meta, false))
     }
 
     /// Rename a project folder and its display name.
@@ -2245,17 +2743,17 @@ fn ensure_project(dir: &Path) -> Result<ProjectMeta, String> {
     Ok(meta)
 }
 
-fn project_summary(dir: &Path, meta: ProjectMeta) -> ProjectSummary {
+fn project_summary(dir: &Path, meta: ProjectMeta, parallel_size: bool) -> ProjectSummary {
     let mut images = Vec::new();
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
-            let path = entry.path();
             if !entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
                 continue;
             }
             if entry.file_name().to_string_lossy().starts_with('.') {
                 continue;
             }
+            let path = entry.path();
             if let Ok(info) = read_info(&path) {
                 images.push(ProjectImage {
                     dir: path.to_string_lossy().into_owned(),
@@ -2269,36 +2767,76 @@ fn project_summary(dir: &Path, meta: ProjectMeta) -> ProjectSummary {
         dir: dir.to_string_lossy().into_owned(),
         name: meta.name,
         created: meta.created,
-        size: folder_bytes(dir),
+        size: folder_bytes_inner(dir, parallel_size),
         images,
     }
 }
 
-fn folder_bytes(dir: &Path) -> u64 {
-    fn walk(dir: &Path, total: &mut u64) {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return;
+fn folder_bytes_seq(dir: &Path, total: &mut u64) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
         };
-        for entry in entries.flatten() {
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            if file_type.is_dir() {
-                walk(&entry.path(), total);
-            } else if file_type.is_file() {
-                if let Ok(meta) = entry.metadata() {
-                    *total += meta.len();
-                }
-            } else if file_type.is_symlink() {
-                if let Ok(meta) = fs::symlink_metadata(entry.path()) {
-                    *total += meta.len();
-                }
+        if file_type.is_dir() {
+            folder_bytes_seq(&entry.path(), total);
+        } else if file_type.is_file() || file_type.is_symlink() {
+            // DirEntry::metadata does not traverse symlinks and avoids allocating entry.path().
+            if let Ok(meta) = entry.metadata() {
+                *total += meta.len();
             }
         }
     }
-    let mut total = 0;
-    walk(dir, &mut total);
-    total
+}
+
+fn folder_bytes_inner(dir: &Path, parallel: bool) -> u64 {
+    if !parallel {
+        let mut total = 0;
+        folder_bytes_seq(dir, &mut total);
+        return total;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            subdirs.push(entry.path());
+        } else if file_type.is_file() || file_type.is_symlink() {
+            if let Ok(meta) = entry.metadata() {
+                total += meta.len();
+            }
+        }
+    }
+    if subdirs.len() <= 1 {
+        for sub in subdirs {
+            folder_bytes_seq(&sub, &mut total);
+        }
+        return total;
+    }
+    let partial: u64 = std::thread::scope(|scope| {
+        let handles: Vec<_> = subdirs
+            .iter()
+            .map(|sub| {
+                scope.spawn(move || {
+                    let mut sum = 0u64;
+                    folder_bytes_seq(sub, &mut sum);
+                    sum
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or(0))
+            .sum()
+    });
+    total + partial
 }
 
 /// Delete a project folder. Only folders with a project file or an image are removed.
@@ -2321,16 +2859,16 @@ pub fn delete_project(project_dir: &Path) -> Result<(), String> {
 
 /// List project folders inside a work folder.
 pub fn list_projects(out_root: &Path) -> Vec<ProjectSummary> {
-    let mut result = Vec::new();
     let Ok(entries) = fs::read_dir(out_root) else {
-        return result;
+        return Vec::new();
     };
     let mut dirs: Vec<PathBuf> = entries
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().map(|ft| ft.is_dir()).unwrap_or(false))
         .map(|e| e.path())
         .collect();
-    dirs.sort();
+    dirs.sort_unstable();
+    let mut candidates: Vec<(PathBuf, ProjectMeta)> = Vec::new();
     for dir in dirs {
         let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
             continue;
@@ -2345,9 +2883,24 @@ pub fn list_projects(out_root: &Path) -> Vec<ProjectSummary> {
         let Ok(meta) = ensure_project(&dir) else {
             continue;
         };
-        result.push(project_summary(&dir, meta));
+        candidates.push((dir, meta));
     }
-    result
+    if candidates.len() <= 1 {
+        return candidates
+            .into_iter()
+            .map(|(dir, meta)| project_summary(&dir, meta, true))
+            .collect();
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = candidates
+            .into_iter()
+            .map(|(dir, meta)| scope.spawn(move || project_summary(&dir, meta, false)))
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .collect()
+    })
 }
 
 pub fn is_sparse(head: &[u8]) -> bool {
@@ -2422,25 +2975,28 @@ fn find_config(config: &Path, name: &str, suffix: &str) -> Option<PathBuf> {
 
 /// Minimal fs_config used when imgkit does not write one.
 fn default_fs_config(dir: &Path, name: &str) -> String {
-    let mut lines = vec![format!("/{name}/ 0 0 0755")];
-    collect_default_perms(dir, name, &mut lines);
-    lines.join("\n") + "\n"
+    let mut out = String::with_capacity(4096);
+    let _ = writeln!(out, "/{name}/ 0 0 0755");
+    collect_default_perms(dir, name, &mut out);
+    out
 }
 
-fn collect_default_perms(dir: &Path, rel: &str, lines: &mut Vec<String>) {
+fn collect_default_perms(dir: &Path, rel: &str, out: &mut String) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    let mut items: Vec<_> = entries.flatten().map(|e| e.path()).collect();
-    items.sort();
-    for path in items {
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+    let mut items: Vec<(OsString, fs::DirEntry)> = entries
+        .flatten()
+        .map(|e| (e.file_name(), e))
+        .collect();
+    items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    for (name_os, entry) in items {
+        let Some(name) = name_os.to_str() else {
             continue;
         };
-        let Ok(meta) = fs::symlink_metadata(&path) else {
+        let Ok(meta) = entry.metadata() else {
             continue;
         };
-        let rel_path = format!("{rel}/{name}");
         let mode = if meta.is_dir() {
             "0755"
         } else if meta.file_type().is_symlink() {
@@ -2450,9 +3006,13 @@ fn collect_default_perms(dir: &Path, rel: &str, lines: &mut Vec<String>) {
         } else {
             "0644"
         };
-        lines.push(format!("{rel_path} 0 0 {mode}"));
+        let _ = writeln!(out, "{rel}/{name} 0 0 {mode}");
         if meta.is_dir() {
-            collect_default_perms(&path, &rel_path, lines);
+            let mut next_rel = String::with_capacity(rel.len() + 1 + name.len());
+            next_rel.push_str(rel);
+            next_rel.push('/');
+            next_rel.push_str(name);
+            collect_default_perms(&entry.path(), &next_rel, out);
         }
     }
 }
