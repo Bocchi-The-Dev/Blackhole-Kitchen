@@ -8,10 +8,14 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 PKGBUILD="$ROOT/packaging/arch/PKGBUILD"
 OUT_DIR="${1:-$ROOT/packaging/arch}"
 
-pkgname=$(sed -n 's/^pkgname=//p' "$PKGBUILD")
+base_pkgname=$(sed -n 's/^pkgname=//p' "$PKGBUILD")
+pkgname="${PKGNAME:-$base_pkgname}"
 pkgver=$(sed -n 's/^pkgver=//p' "$PKGBUILD")
 pkgrel=$(sed -n 's/^pkgrel=//p' "$PKGBUILD")
 pkgdesc=$(sed -n 's/^pkgdesc="\(.*\)"$/\1/p' "$PKGBUILD")
+if [ -n "${PKGDESC_SUFFIX:-}" ]; then
+  pkgdesc="$pkgdesc ($PKGDESC_SUFFIX)"
+fi
 url=$(sed -n 's/^url="\(.*\)"$/\1/p' "$PKGBUILD")
 arch=x86_64
 fullver="$pkgver-$pkgrel"
@@ -71,6 +75,10 @@ builddate=$(date +%s)
   echo "size = $isize"
   echo "arch = $arch"
   echo "license = GPL-3.0-only"
+  if [ "$pkgname" != "$base_pkgname" ]; then
+    echo "provides = $base_pkgname=$fullver"
+    echo "conflict = $base_pkgname"
+  fi
   for dep in "${deps[@]}"; do
     echo "depend = $dep"
   done

@@ -35,8 +35,24 @@ jobs:
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib
 
   linux:
-    name: Build (Linux)
+    name: Build (Linux${{ matrix.label }})
     runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: standard
+            label: ""
+            suffix: ""
+            rustflags: ""
+            pkgname: ""
+            desc_suffix: ""
+          - variant: avx
+            label: " AVX"
+            suffix: "-avx"
+            rustflags: "-C target-feature=+avx,+sse4.2,+popcnt"
+            pkgname: "blackhole-kitchen-avx"
+            desc_suffix: "AVX, no AVX2"
     steps:
       - uses: actions/checkout@v4
 
@@ -53,6 +69,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+          prefix-key: v0-rust${{ matrix.suffix }}
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -64,9 +81,14 @@ jobs:
         run: npm ci
 
       - name: Build app
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
         run: npm run build -- --bundles deb
 
-      - name: Build Arch package and repository
+      - name: Build Arch package
+        env:
+          PKGNAME: ${{ matrix.pkgname }}
+          PKGDESC_SUFFIX: ${{ matrix.desc_suffix }}
         run: |
           set -euo pipefail
           bash packaging/arch/make-pkg.sh packaging/arch
@@ -75,31 +97,33 @@ jobs:
             echo "No Arch package was built" >&2
             exit 1
           fi
-          python3 packaging/arch/make-repo.py pages/arch/x86_64 "$pkg" "packaging/arch/.$(basename "$pkg").PKGINFO"
+          if [ "${{ matrix.variant }}" = "standard" ]; then
+            python3 packaging/arch/make-repo.py pages/arch/x86_64 "$pkg" "packaging/arch/.$(basename "$pkg").PKGINFO"
+          fi
 
       - name: Upload Linux .deb artifact
         uses: actions/upload-artifact@v4
         with:
-          name: blackhole-kitchen-linux-deb
+          name: blackhole-kitchen-linux${{ matrix.suffix }}-deb
           path: src-tauri/target/release/bundle/deb/*.deb
           if-no-files-found: error
 
       - name: Upload portable Linux binary artifact
         uses: actions/upload-artifact@v4
         with:
-          name: blackhole-kitchen-linux-portable
+          name: blackhole-kitchen-linux${{ matrix.suffix }}-portable
           path: src-tauri/target/release/blackhole-kitchen
           if-no-files-found: error
 
       - name: Upload Arch package artifact
         uses: actions/upload-artifact@v4
         with:
-          name: blackhole-kitchen-arch
+          name: blackhole-kitchen-arch${{ matrix.suffix }}
           path: packaging/arch/*.pkg.tar.zst
           if-no-files-found: error
 
       - name: Upload Pages artifact
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        if: matrix.variant == 'standard' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: actions/upload-pages-artifact@v3
         with:
           path: pages
@@ -124,8 +148,20 @@ jobs:
         uses: actions/deploy-pages@v4
 
   windows:
-    name: Build (Windows)
+    name: Build (Windows${{ matrix.label }})
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: standard
+            label: ""
+            suffix: ""
+            rustflags: ""
+          - variant: avx
+            label: " AVX"
+            suffix: "-avx"
+            rustflags: "-C target-feature=+avx,+sse4.2,+popcnt"
     steps:
       - uses: actions/checkout@v4
 
@@ -136,6 +172,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+          prefix-key: v0-rust${{ matrix.suffix }}
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -147,6 +184,8 @@ jobs:
         run: npm ci
 
       - name: Build app
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
         run: npm run build -- --bundles nsis
 
       - name: Stage tools for portable build
@@ -158,7 +197,7 @@ jobs:
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
-          name: blackhole-kitchen-windows
+          name: blackhole-kitchen-windows${{ matrix.suffix }}
           path: |
             src-tauri/target/release/blackhole-kitchen.exe
             src-tauri/target/release/binaries/windows-x86_64/*

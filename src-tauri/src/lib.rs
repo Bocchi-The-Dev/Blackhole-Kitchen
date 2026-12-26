@@ -4,7 +4,9 @@ use kitchen::{
     delete_project as remove_project, list_projects, resolve_bin_dir, Kitchen, Progress,
     ProjectSummary, RepackOptions, UnpackResult,
 };
-use tauri::Emitter;
+use std::path::PathBuf;
+use tauri::{Emitter, Manager};
+use tauri_plugin_dialog::DialogExt;
 
 async fn blocking<T, F>(f: F) -> Result<T, String>
 where
@@ -15,9 +17,6 @@ where
         .await
         .map_err(|e| format!("Task failed: {e}"))?
 }
-use std::path::PathBuf;
-use tauri::Manager;
-use tauri_plugin_dialog::DialogExt;
 
 struct AppState {
     kitchen: Kitchen,

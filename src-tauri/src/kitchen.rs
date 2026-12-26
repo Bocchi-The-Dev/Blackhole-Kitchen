@@ -176,7 +176,7 @@ pub fn parse_progress_line(line: &str) -> Option<Progress> {
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum LineFilter {
     None,
     DebugfsStdout,
@@ -271,7 +271,6 @@ fn spawn_reader<R: Read + Send + 'static>(
     })
 }
 
-#[derive(Debug, Clone, Default)]
 struct FsConfigEntry {
     uid: u32,
     gid: u32,
@@ -279,7 +278,6 @@ struct FsConfigEntry {
     capabilities: Option<String>,
 }
 
-#[derive(Debug, Clone, Default)]
 struct FsConfig {
     entries: HashMap<String, FsConfigEntry>,
 }
@@ -425,7 +423,7 @@ fn regex_prefix_len(pattern: &str) -> usize {
     count
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum EntryKind {
     Dir,
     File,
@@ -445,7 +443,7 @@ fn entry_kind(entry: &ProjectEntry) -> EntryKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ContextFilter {
     Any,
     File,
@@ -480,20 +478,17 @@ fn parse_context_filter(parts: &[&str]) -> ContextFilter {
     }
 }
 
-#[derive(Debug, Clone)]
 struct ContextMatch {
     context: String,
     filter: ContextFilter,
 }
 
-#[derive(Debug, Clone)]
 struct ContextRule {
     context: String,
     filter: ContextFilter,
     score: usize,
 }
 
-#[derive(Debug, Clone, Default)]
 struct FileContexts {
     exact: HashMap<String, Vec<ContextMatch>>,
     rules: Vec<ContextRule>,
@@ -654,7 +649,6 @@ fn target_path(rel: &str, mount_point: &str) -> String {
     out
 }
 
-#[derive(Debug, Clone)]
 struct ProjectEntry {
     rel: String,
     src: PathBuf,
@@ -827,6 +821,14 @@ fn collect_entries_walk(
     Ok(())
 }
 
+fn ensure_parent_dir(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
+    }
+    Ok(())
+}
+
 fn create_staging_tree(entries: &[ProjectEntry], stage: &Path) -> Result<(), String> {
     if let Err(err) = fs::create_dir(stage) {
         if err.kind() == std::io::ErrorKind::AlreadyExists {
@@ -857,36 +859,25 @@ fn create_staging_tree(entries: &[ProjectEntry], stage: &Path) -> Result<(), Str
                 .link_target
                 .as_deref()
                 .ok_or_else(|| format!("Missing symlink target for {}", entry.src.display()))?;
-            #[cfg(unix)]
-            {
-                if let Err(err) = std::os::unix::fs::symlink(target, &dst) {
-                    if err.kind() == std::io::ErrorKind::NotFound {
-                        if let Some(parent) = dst.parent() {
-                            fs::create_dir_all(parent)
-                                .map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
-                        }
-                        std::os::unix::fs::symlink(target, &dst)
-                            .map_err(|e| format!("Cannot create symlink {}: {e}", dst.display()))?;
-                    } else {
-                        return Err(format!("Cannot create symlink {}: {err}", dst.display()));
-                    }
-                }
-            }
-            #[cfg(windows)]
+            #[cfg(any(unix, windows))]
             {
                 let create_link = || {
-                    if entry.src.is_dir() {
-                        std::os::windows::fs::symlink_dir(target, &dst)
-                    } else {
-                        std::os::windows::fs::symlink_file(target, &dst)
+                    #[cfg(unix)]
+                    {
+                        std::os::unix::fs::symlink(target, &dst)
+                    }
+                    #[cfg(windows)]
+                    {
+                        if entry.src.is_dir() {
+                            std::os::windows::fs::symlink_dir(target, &dst)
+                        } else {
+                            std::os::windows::fs::symlink_file(target, &dst)
+                        }
                     }
                 };
                 if let Err(err) = create_link() {
                     if err.kind() == std::io::ErrorKind::NotFound {
-                        if let Some(parent) = dst.parent() {
-                            fs::create_dir_all(parent)
-                                .map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
-                        }
+                        ensure_parent_dir(&dst)?;
                         create_link()
                             .map_err(|e| format!("Cannot create symlink {}: {e}", dst.display()))?;
                     } else {
@@ -903,10 +894,7 @@ fn create_staging_tree(entries: &[ProjectEntry], stage: &Path) -> Result<(), Str
             match fs::hard_link(&entry.src, &dst) {
                 Ok(()) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    if let Some(parent) = dst.parent() {
-                        fs::create_dir_all(parent)
-                            .map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
-                    }
+                    ensure_parent_dir(&dst)?;
                     if fs::hard_link(&entry.src, &dst).is_err() {
                         fs::copy(&entry.src, &dst)
                             .map_err(|e| format!("Cannot copy {}: {e}", entry.src.display()))?;
@@ -1073,7 +1061,7 @@ fn command_output(program: &Path, args: &[&str]) -> String {
 type NoInput = fn(&mut dyn Write) -> Result<(), String>;
 const NO_INPUT: Option<NoInput> = None;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 struct Ext4InodeInfo {
     ino: u64,
     mode: u32,
@@ -1678,17 +1666,20 @@ impl Kitchen {
             .wait()
             .map_err(|e| format!("Cannot wait for {}: {e}", program.display()))?;
 
-        let shown_args: Vec<String> = args
-            .iter()
-            .map(|a| {
-                if a.contains(' ') {
-                    format!("\"{a}\"")
-                } else {
-                    a.clone()
-                }
-            })
-            .collect();
-        let mut log = format!("$ {} {}\n", display, shown_args.join(" "));
+        let mut log = String::with_capacity(display.len() + stdout.len() + stderr.len() + 64);
+        log.push_str("$ ");
+        log.push_str(display);
+        for a in args {
+            log.push(' ');
+            if a.contains(' ') {
+                log.push('"');
+                log.push_str(a);
+                log.push('"');
+            } else {
+                log.push_str(a);
+            }
+        }
+        log.push('\n');
         if !stdout.trim().is_empty() {
             log.push_str(stdout.trim_end());
             log.push('\n');
@@ -2629,37 +2620,36 @@ fn write_info(project_dir: &Path, info: &ImageInfo) -> Result<(), String> {
     write_text_atomic(&path, &text)
 }
 
+fn check_safe_name(label: &str, name: &str) -> Result<String, String> {
+    if name.eq_ignore_ascii_case("rebuilt") {
+        return Err(format!("{label} name cannot be \"rebuilt\": {name}"));
+    }
+    if name.contains(|c| {
+        matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control()
+    }) {
+        return Err(format!("{label} name has invalid characters: {name}"));
+    }
+    Ok(name.to_string())
+}
+
 fn valid_project_name(name: &str) -> Result<String, String> {
     let name = name.trim();
     if name.is_empty() {
         return Err("Project name cannot be empty.".to_string());
     }
-    if name.starts_with('.') || name.eq_ignore_ascii_case("rebuilt") {
+    if name.starts_with('.') {
         return Err(format!(
             "Project name cannot start with a dot or be \"rebuilt\": {name}"
         ));
     }
-    if name.contains(|c| {
-        matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control()
-    }) {
-        return Err(format!("Project name has invalid characters: {name}"));
-    }
-    Ok(name.to_string())
+    check_safe_name("Project", name)
 }
 
 fn valid_image_name(name: &str) -> Result<String, String> {
     if name.is_empty() || name == "." || name == ".." || name.starts_with('.') {
         return Err(format!("Invalid image name: \"{name}\""));
     }
-    if name.eq_ignore_ascii_case("rebuilt") {
-        return Err(format!("Image name cannot be \"rebuilt\": {name}"));
-    }
-    if name.contains(|c| {
-        matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control()
-    }) {
-        return Err(format!("Image name has invalid characters: {name}"));
-    }
-    Ok(name.to_string())
+    check_safe_name("Image", name)
 }
 
 fn meta_path(dir: &Path) -> PathBuf {
