@@ -495,12 +495,15 @@ function renderProjects() {
 
 /* ---------- Project actions ---------- */
 
+let scanToken = 0;
 async function scanProjects() {
   if (!invoke) return;
   const dir = workDir();
   if (!dir) return;
+  const token = ++scanToken;
   try {
     const projects = await invoke("scan_projects", { outDir: dir });
+    if (token !== scanToken) return;
     for (const p of projects) {
       p._searchText = [
         p.name,

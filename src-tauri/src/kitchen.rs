@@ -1344,7 +1344,7 @@ fn write_erofs_tar<W: Write + ?Sized>(
     let mut pax: Vec<u8> = Vec::with_capacity(256);
     let mut lookup_buf = String::with_capacity(256);
     let mut target_buf = String::with_capacity(256);
-    let mut io_buf = vec![0u8; 256 * 1024];
+    let mut io_buf = vec![0u8; 1024 * 1024];
 
     for entry in entries {
         let name = if entry.rel.is_empty() {
@@ -1772,7 +1772,7 @@ impl Kitchen {
 
             let script_file = fs::File::create(&script_path)
                 .map_err(|e| format!("Cannot create {}: {e}", script_path.display()))?;
-            let mut writer = BufWriter::with_capacity(256 * 1024, script_file);
+            let mut writer = BufWriter::with_capacity(512 * 1024, script_file);
             for entry in entries {
                 let cfg = perms.lookup_with_buf(&entry.rel, mount_key, name_key, &mut lookup_buf);
                 let uid = cfg.map(|item| item.uid).unwrap_or(0);
@@ -1893,7 +1893,7 @@ impl Kitchen {
             let mut target_buf = String::with_capacity(256);
             let fs_config_file = fs::File::create(&fs_config_path)
                 .map_err(|e| format!("Cannot create {}: {e}", fs_config_path.display()))?;
-            let mut writer = BufWriter::with_capacity(256 * 1024, fs_config_file);
+            let mut writer = BufWriter::with_capacity(512 * 1024, fs_config_file);
             let mut root_uid = 0u32;
             let mut root_gid = 0u32;
             for entry in entries {
@@ -2063,7 +2063,7 @@ impl Kitchen {
         }
         args.push(pack_out.to_string_lossy().into_owned());
         let writer = |stdin: &mut dyn Write| {
-            let mut buf_writer = BufWriter::with_capacity(256 * 1024, stdin);
+            let mut buf_writer = BufWriter::with_capacity(1024 * 1024, stdin);
             write_erofs_tar(&mut buf_writer, entries, perms, contexts, info, timestamp)
         };
         emit_progress(progress, "pack", "erofs image packing", None, None, None);
@@ -2763,68 +2763,46 @@ fn project_summary(dir: &Path, meta: ProjectMeta, parallel_size: bool) -> Projec
 }
 
 fn folder_bytes_seq(dir: &Path, total: &mut u64) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if file_type.is_dir() {
-            folder_bytes_seq(&entry.path(), total);
-        } else if file_type.is_file() || file_type.is_symlink() {
-            // DirEntry::metadata does not traverse symlinks and avoids allocating entry.path().
-            if let Ok(meta) = entry.metadata() {
-                *total += meta.len();
+    let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&cur) else { continue; };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else { continue; };
+            if file_type.is_dir() {
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with(".repack-") { continue; }
+                stack.push(entry.path());
+            } else if file_type.is_file() || file_type.is_symlink() {
+                if let Ok(meta) = entry.metadata() { *total += meta.len(); }
             }
         }
     }
 }
 
 fn folder_bytes_inner(dir: &Path, parallel: bool) -> u64 {
-    if !parallel {
-        let mut total = 0;
-        folder_bytes_seq(dir, &mut total);
-        return total;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
-    };
+    let Ok(entries) = fs::read_dir(dir) else { return 0; };
     let mut subdirs: Vec<PathBuf> = Vec::new();
     let mut total = 0u64;
     for entry in entries.flatten() {
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
+        let Ok(file_type) = entry.file_type() else { continue; };
         if file_type.is_dir() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with(".repack-") { continue; }
             subdirs.push(entry.path());
         } else if file_type.is_file() || file_type.is_symlink() {
-            if let Ok(meta) = entry.metadata() {
-                total += meta.len();
-            }
+            if let Ok(meta) = entry.metadata() { total += meta.len(); }
         }
     }
-    if subdirs.len() <= 1 {
-        for sub in subdirs {
-            folder_bytes_seq(&sub, &mut total);
-        }
+    if !parallel || subdirs.len() <= 1 {
+        for sub in subdirs { folder_bytes_seq(&sub, &mut total); }
         return total;
     }
     let partial: u64 = std::thread::scope(|scope| {
         let handles: Vec<_> = subdirs
             .iter()
-            .map(|sub| {
-                scope.spawn(move || {
-                    let mut sum = 0u64;
-                    folder_bytes_seq(sub, &mut sum);
-                    sum
-                })
-            })
+            .map(|sub| scope.spawn(move || { let mut sum = 0u64; folder_bytes_seq(sub, &mut sum); sum }))
             .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or(0))
-            .sum()
+        handles.into_iter().map(|h| h.join().unwrap_or(0)).sum()
     });
     total + partial
 }
@@ -2866,11 +2844,12 @@ pub fn list_projects(out_root: &Path) -> Vec<ProjectSummary> {
         if name.starts_with('.') || name == "rebuilt" {
             continue;
         }
-        let is_project = meta_path(&dir).is_file() || dir.join(PERMS_DIR).join(INFO_FILE).is_file();
-        if !is_project {
-            continue;
-        }
-        let Ok(meta) = ensure_project(&dir) else {
+        let meta_file = meta_path(&dir);
+        let meta = if meta_file.is_file() {
+            match read_project_meta(&dir) { Ok(m) => m, Err(_) => continue }
+        } else if dir.join(PERMS_DIR).join(INFO_FILE).is_file() {
+            match ensure_project(&dir) { Ok(m) => m, Err(_) => continue }
+        } else {
             continue;
         };
         candidates.push((dir, meta));
