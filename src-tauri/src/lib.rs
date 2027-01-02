@@ -122,6 +122,14 @@ async fn scan_projects(out_dir: String) -> Vec<ProjectSummary> {
 }
 
 #[tauri::command]
+async fn get_project_size(project_dir: String) -> u64 {
+    let project_dir = PathBuf::from(project_dir.trim());
+    blocking(move || Ok(kitchen::project_size(&project_dir)))
+        .await
+        .unwrap_or(0)
+}
+
+#[tauri::command]
 async fn create_project(
     state: tauri::State<'_, AppState>,
     out_dir: String,
@@ -231,6 +239,7 @@ pub fn run() {
             unpack_image,
             repack_image,
             scan_projects,
+            get_project_size,
             create_project,
             delete_project,
             rename_project,

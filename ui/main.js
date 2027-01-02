@@ -526,9 +526,27 @@ async function scanProjects() {
       if (state.repackImage !== previous) loadProjectDefaults();
       refreshRepackOptions();
     }
+    loadProjectSizes(token);
   } catch (err) {
     appendLog(`Error: ${err}`, "log-err");
   }
+}
+
+async function loadProjectSizes(token) {
+  for (const p of state.projects) {
+    if (token !== scanToken) return;
+    try {
+      const size = await invoke("get_project_size", { projectDir: p.dir });
+      if (token !== scanToken) return;
+      const target = state.projects.find((x) => x.dir === p.dir);
+      if (target) target.size = size || 0;
+    } catch (_err) {
+      /* size is cosmetic */
+    }
+  }
+  if (token !== scanToken) return;
+  if (state.view === "home") renderHome();
+  if (state.view === "projects") renderProjects();
 }
 
 async function createProject() {

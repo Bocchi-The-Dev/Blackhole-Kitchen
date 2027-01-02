@@ -2733,7 +2733,7 @@ fn ensure_project(dir: &Path) -> Result<ProjectMeta, String> {
     Ok(meta)
 }
 
-fn project_summary(dir: &Path, meta: ProjectMeta, parallel_size: bool) -> ProjectSummary {
+fn project_summary(dir: &Path, meta: ProjectMeta, compute_size: bool) -> ProjectSummary {
     let mut images = Vec::new();
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
@@ -2757,9 +2757,13 @@ fn project_summary(dir: &Path, meta: ProjectMeta, parallel_size: bool) -> Projec
         dir: dir.to_string_lossy().into_owned(),
         name: meta.name,
         created: meta.created,
-        size: folder_bytes_inner(dir, parallel_size),
+        size: if compute_size { folder_bytes_inner(dir, false) } else { 0 },
         images,
     }
+}
+
+pub fn project_size(project_dir: &Path) -> u64 {
+    folder_bytes_inner(project_dir, false)
 }
 
 fn folder_bytes_seq(dir: &Path, total: &mut u64) {
@@ -2857,7 +2861,7 @@ pub fn list_projects(out_root: &Path) -> Vec<ProjectSummary> {
     if candidates.len() <= 1 {
         return candidates
             .into_iter()
-            .map(|(dir, meta)| project_summary(&dir, meta, true))
+            .map(|(dir, meta)| project_summary(&dir, meta, false))
             .collect();
     }
     std::thread::scope(|scope| {
